@@ -428,6 +428,16 @@ verify_jwt = false
 [functions.get-blog-preview]
 verify_jwt = false
 
+# FE volá s publishable klíčem v apikey headeru, často bez session. Gateway ho
+# dnes pustí i s verify_jwt = true, ale jen kvůli přechodu ze starých klíčů;
+# @supabase/server chce pro auth 'publishable' kontrolu vypnutou. Klíč ověří
+# withSupabase, přístup dá review token (UUID, expirace, zaplacená objednávka).
+[functions.get-review-request]
+verify_jwt = false
+
+[functions.submit-review]
+verify_jwt = false
+
 # Podporuje anonymní i přihlášený checkout. Anonymní volání posílá jen
 # publishable klíč v apikey headeru (bez JWT v Authorization) — gateway JWT
 # check by ho odmítl (401) dřív, než doběhne do funkce. Auth řeší withSupabase
