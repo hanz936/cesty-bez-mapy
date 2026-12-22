@@ -1,0 +1,167 @@
+// Handler testy: skutečný index.ts i supabase-js, nahrazený je jen fetch (Stripe, Supabase).
+// Stripe klient si klíč i fetch bere při importu, proto env a fetch napřed a index.ts až
+// přes await import() (stejně jako ve stripe-webhook/index.test.ts).
+import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const GUIDE = "11111111-1111-4111-8111-111111111111";
+const RETIRED = "22222222-2222-4222-8222-222222222222";
+const DELETED = "44444444-4444-4444-8444-444444444444";
+const UNPRICED = "55555555-5555-4555-8555-555555555555";
+const ITINERARY = "33333333-3333-4333-8333-333333333333";
+const USER = "a0000000-0000-4000-8000-000000000001";
+const OTHER = "b0000000-0000-4000-8000-000000000002";
+const REQUEST = "d0000000-0000-4000-8000-00000000000a";
+
+const PRODUCTS = [
+  { id: GUIDE, title: "Průvodce", slug: "pruvodce", stripe_price_id: "price_guide", is_active: true, is_deleted: false },
+  { id: RETIRED, title: "Vyřazený", slug: "vyrazeny", stripe_price_id: "price_retired", is_active: false, is_deleted: false },
+  { id: DELETED, title: "Smazaný", slug: "smazany", stripe_price_id: "price_deleted", is_active: true, is_deleted: true },
+  { id: UNPRICED, title: "Bez ceny", slug: "bez-ceny", stripe_price_id: null, is_active: true, is_deleted: false },
+  { id: ITINERARY, title: "Itinerář na míru", slug: "itinerar-na-miru", stripe_price_id: "price_itinerary", is_active: true, is_deleted: false },
+];
+
+const VERIFY_AGAIN = "Žádost o itinerář se nepodařilo ověřit. Vyplň prosím dotazník znovu.";
+const ALREADY_PAID = "Tahle žádost o itinerář už je zaplacená nebo uzavřená.";
+
+let request = { id: REQUEST, auth_user_id: USER, status: "new", order_items: [] as { id: string }[] };
+let requestLoadFails = false;
+let sessions: URLSearchParams[] = [];
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const req = new Request(input, init);
+  const url = new URL(req.url);
+  if (url.host === "api.stripe.com") {
+    sessions.push(new URLSearchParams(await req.text()));
+    return json({ id: "cs_test_1", url: "https://checkout.stripe.test/1" });
+  }
+  if (url.pathname.endsWith("/rpc/check_rate_limit")) return json(true);
+  if (url.pathname.endsWith("/products")) {
+    const matches = (column: "is_active" | "is_deleted", value: boolean) =>
+      [null, `eq.${value}`].includes(url.searchParams.get(column));
+    return json(PRODUCTS.filter((p) =>
+      url.searchParams.get("id")?.includes(p.id) && matches("is_active", p.is_active) && matches("is_deleted", p.is_deleted)
+    ));
+  }
+  if (url.pathname.endsWith("/custom_itinerary_requests")) {
+    if (requestLoadFails) return json({ message: "boom" }, 500);
+    // Jako Postgres: UUID bez ohledu na velikost písmen, cokoli jiného je chyba 22P02.
+    const [id, owner] = ["id", "auth_user_id"].map((name) => url.searchParams.get(name)?.slice(3).toLowerCase() ?? "");
+    if (![id, owner].every((value) => /^[0-9a-f-]{36}$/.test(value))) return json({ code: "22P02", message: "invalid uuid" }, 400);
+    const mine = id === request.id && owner === request.auth_user_id;
+    return json(mine ? [{ status: request.status, order_items: request.order_items }] : []);
+  }
+  return json([]);
+}
+
+Deno.env.set("STRIPE_SECRET_KEY", "sk_test_fake");
+Deno.env.delete("SENTRY_DSN");
+globalThis.fetch = fakeFetch;
+const { handleCreateCheckoutSession } = await import("./index.ts");
+const supabaseAdmin = createClient("http://supabase.test", "fake", { auth: { persistSession: false } });
+
+type Item = { product_id: string; quantity?: number; custom_itinerary_request_id?: string };
+
+async function checkout(line_items: Item[], { user = USER as string | null, body = {} } = {}) {
+  sessions = [];
+  const res = await handleCreateCheckoutSession(
+    new Request("http://localhost/create-checkout-session", {
+      method: "POST",
+      body: JSON.stringify({
+        line_items,
+        success_url: "http://localhost:5173/ok",
+        cancel_url: "http://localhost:5173/kosik",
+        ...body,
+      }),
+    }),
+    { supabaseAdmin, authMode: user ? "user" : "publishable", userClaims: user ? { id: user } : null },
+  );
+  return { status: res.status, body: await res.json() };
+}
+
+const itinerary = (requestId = REQUEST): Item[] => [{ product_id: ITINERARY, custom_itinerary_request_id: requestId }];
+
+/** Odmítnutí: 400 s textem pro zákazníka a žádná platba ve Stripe. */
+async function assertRefused(message: string, items: Item[], options?: Parameters<typeof checkout>[1]) {
+  const { status, body } = await checkout(items, options);
+  assertEquals([status, body.error, sessions.length], [400, message, 0]);
+  return body;
+}
+
+Deno.test("the session holds the prices of the cart and no product ids in the metadata", async () => {
+  const { status } = await checkout([{ product_id: GUIDE, quantity: 2 }]);
+  assertEquals(status, 200);
+  assertEquals(sessions[0].get("line_items[0][price]"), "price_guide");
+  assertEquals(sessions[0].get("line_items[0][quantity]"), "2");
+  assertEquals(sessions[0].get("metadata[supabase_user_id]"), USER);
+  assertEquals(sessions[0].get("metadata[is_company]"), "false");
+  assertEquals(sessions[0].has("metadata[product_ids]"), false);
+});
+
+Deno.test("a product without a Stripe price is our error, not the customer's", async () => {
+  assertEquals((await checkout([{ product_id: UNPRICED }])).status, 500);
+  assertEquals(sessions, []);
+});
+
+Deno.test("a return address outside the shop is refused", async () => {
+  for (const name of ["success_url", "cancel_url"]) {
+    await assertRefused("Nepovolená URL adresa", [{ product_id: GUIDE }], { body: { [name]: "https://example.com/" } });
+  }
+});
+
+Deno.test("a cart with an unavailable product is refused and says which one", async () => {
+  const body = await assertRefused(
+    "Některé položky košíku už nejsou v prodeji. Odeber je prosím a zkus to znovu.",
+    [{ product_id: GUIDE }, { product_id: RETIRED }, { product_id: DELETED }],
+  );
+  assertEquals(body.unavailable_product_ids, [RETIRED, DELETED]);
+});
+
+Deno.test("the same product twice is refused", async () => {
+  await assertRefused("Každý produkt může být v košíku jen jednou.", [{ product_id: GUIDE }, { product_id: GUIDE }]);
+});
+
+Deno.test("incomplete billing fields are refused in Czech", async () => {
+  await assertRefused("Vyplň prosím všechny fakturační údaje.", [{ product_id: GUIDE }], {
+    body: { billing: { is_company: true } },
+  });
+});
+
+Deno.test("the caller's own open request passes", async () => {
+  for (const status of ["new", "in_progress"]) {
+    request = { ...request, status };
+    assertEquals((await checkout(itinerary())).status, 200);
+    assertEquals(JSON.parse(sessions[0].get("metadata[custom_requests]")!), { [ITINERARY]: REQUEST });
+  }
+  request = { ...request, status: "new" };
+});
+
+Deno.test("a request that cannot be verified is refused", async () => {
+  await assertRefused(VERIFY_AGAIN, itinerary("d0000000-0000-4000-8000-0000000000ff")); // neexistuje
+  await assertRefused(VERIFY_AGAIN, itinerary("neni-uuid"));
+  await assertRefused(VERIFY_AGAIN, itinerary(REQUEST.toUpperCase())); // databáze ID vrací malými písmeny
+  await assertRefused(VERIFY_AGAIN, itinerary(), { user: OTHER });
+  await assertRefused(VERIFY_AGAIN, itinerary(), { user: null });
+  await assertRefused(VERIFY_AGAIN, [{ product_id: GUIDE, custom_itinerary_request_id: REQUEST }]);
+});
+
+Deno.test("a paid or closed request is refused", async () => {
+  const open = request;
+  for (const status of ["paid", "completed", "cancelled"]) {
+    request = { ...open, status };
+    await assertRefused(ALREADY_PAID, itinerary());
+  }
+  request = { ...open, order_items: [{ id: "item-1" }] };
+  await assertRefused(ALREADY_PAID, itinerary());
+  request = open;
+});
+
+Deno.test("a request that cannot be loaded answers 500 without a payment", async () => {
+  requestLoadFails = true;
+  const { status } = await checkout(itinerary());
+  requestLoadFails = false;
+  assertEquals([status, sessions.length], [500, 0]);
+});
