@@ -26,6 +26,7 @@ import { serveEdge } from "../_shared/serveEdge.ts";
 import { makeEcomailClient, getEcomailListId } from "../_shared/ecomail/config.ts";
 import { syncCustomerToEcomail } from "../_shared/ecomail/syncCustomer.ts";
 import { logInfo, logWarn, logError, maskEmail } from "../_shared/log.ts";
+import { buildDownloadUrl, buildReviewUrl } from "../_shared/emailLinks.ts";
 import type { Database } from "../_shared/database.types.ts";
 
 const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
@@ -39,8 +40,6 @@ const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
 const webhookSecret = Deno.env.get("STRIPE_WEBHOOK_SECRET")!;
-
-const SITE_URL = Deno.env.get("SITE_URL") ?? "https://cestybezmapy.cz";
 
 // Pomocná funkce pro generování náhodného tokenu
 function generateToken(length: number = 32): string {
@@ -718,7 +717,6 @@ async function scheduleReviewInvitation(ctx: FollowUpContext): Promise<void> {
     return;
   }
 
-  const reviewUrl = `${SITE_URL}/recenze/pridat?token=${request.token}`;
   let messageId: string;
   try {
     const result = await sendEmail(makeResendClient(), {
@@ -728,7 +726,7 @@ async function scheduleReviewInvitation(ctx: FollowUpContext): Promise<void> {
       scheduledAt: reviewInvitationScheduledAt(new Date()),
       templateProps: {
         customerName: ctx.customerName,
-        reviewUrl,
+        reviewUrl: buildReviewUrl(request.token),
         productTitles: ctx.products.map((p) => p.title),
       },
     }, { supabase: ctx.supabase });
@@ -781,9 +779,6 @@ async function sendCheckoutEmails(ctx: CheckoutEmailContext): Promise<void> {
     ctx.orderItems,
     decision.standardProductIds
   );
-  const downloadUrl = ctx.downloadToken
-    ? `${SITE_URL}/download/${ctx.downloadToken}`
-    : undefined;
 
   const resend = makeResendClient();
   let primaryMessageId: string | null = null;
@@ -799,7 +794,7 @@ async function sendCheckoutEmails(ctx: CheckoutEmailContext): Promise<void> {
           orderId: ctx.orderId,
           items,
           totalAmount: ctx.totalAmount,
-          downloadUrl,
+          downloadUrl: ctx.downloadToken ? buildDownloadUrl(ctx.downloadToken) : undefined,
         },
       }, { supabase: ctx.supabase });
       primaryMessageId = result.messageId;
