@@ -1,10 +1,12 @@
 import React, { useState, useCallback, useEffect } from 'react';
+import { isAuthRetryableFetchError } from '@supabase/supabase-js';
 import { useNavigate } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
 import PageTitle from '../components/common/PageTitle';
 import { Input, TextArea, MultiStepForm, CustomCheckbox, CustomRadio, TurnstileField } from '../components/ui';
 import { ROUTES } from '../constants';
 import { BASE_PATH } from '../constants/app';
+import { ensureUserId } from '../lib/ensureUserId';
 import { supabase } from '../lib/supabase';
 import { trackEvent, ANALYTICS_EVENTS } from '../lib/analytics';
 
@@ -148,33 +150,7 @@ const CustomItineraryForm = React.memo(() => {
 
     try {
       // STEP 1: Get or create anonymous user session
-      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-
-      let userId: string;
-
-      if (sessionError || !sessionData.session) {
-        // No session exists - create anonymous user
-        const { data: authData, error: authError } = await supabase.auth.signInAnonymously({
-          options: {
-            captchaToken,
-            data: {
-              is_anonymous: true
-            }
-          }
-        });
-
-        if (authError) {
-          console.error('Chyba při vytváření anonymního uživatele:', authError);
-          showNotification('Chyba při odesílání formuláře. Zkuste to prosím znovu.', 'error');
-          setIsSubmitting(false);
-          return;
-        }
-
-        userId = authData.user!.id;
-      } else {
-        // Use existing session
-        userId = sessionData.session.user.id;
-      }
+      const userId = await ensureUserId(captchaToken);
 
       // STEP 2: Prepare data for database (form_data as JSONB)
       const requestData = {
@@ -248,7 +224,12 @@ const CustomItineraryForm = React.memo(() => {
 
     } catch (error) {
       console.error('Neočekávaná chyba:', error);
-      showNotification('Chyba při odesílání formuláře. Zkuste to prosím znovu.', 'error');
+      showNotification(
+        isAuthRetryableFetchError(error)
+          ? 'Nepodařilo se spojit se serverem. Zkus to prosím znovu za minutu.'
+          : 'Chyba při odesílání formuláře. Zkuste to prosím znovu.',
+        'error',
+      );
     } finally {
       setIsSubmitting(false);
     }

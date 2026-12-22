@@ -5,6 +5,7 @@
 // ================================================
 
 import React, { useState, useCallback, useEffect } from 'react';
+import { FunctionsHttpError, isAuthRetryableFetchError } from '@supabase/supabase-js';
 import { useNavigate } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
 import PageTitle from '../components/common/PageTitle';
@@ -14,8 +15,25 @@ import type { BillingFormValue } from '../components/cart/BillingForm.jsx';
 import { BASE_PATH, ROUTES } from '../constants';
 import { useCart } from '../contexts';
 import type { CartItem } from '../contexts';
+import { ensureUserId } from '../lib/ensureUserId';
 import { supabase } from '../lib/supabase';
 import { trackEvent, ANALYTICS_EVENTS } from '../lib/analytics';
+
+const CHECKOUT_FAILED = 'Nastala chyba při zpracování platby. Zkus to prosím znovu.';
+
+/** Text pro zákazníka nese jen odpověď 400 a 429, ostatní chyby mají technický popis. */
+async function checkoutErrorText(error: unknown, cartItems: CartItem[]): Promise<string> {
+  if (!(error instanceof FunctionsHttpError)) return CHECKOUT_FAILED;
+  const response = error.context as Response;
+  if (response.status !== 400 && response.status !== 429) return CHECKOUT_FAILED;
+  // Tělo, které není JSON, vyhodí chybu; obecný text k ní ukáže volající.
+  const body = (await response.json()) as { error?: string; unavailable_product_ids?: string[] };
+  if (!body.error) return CHECKOUT_FAILED;
+  const unavailable = cartItems.filter((item) => body.unavailable_product_ids?.includes(item.id));
+  return unavailable.length > 0
+    ? `${body.error} Jde o: ${unavailable.map((item) => item.title).join(', ')}.`
+    : body.error;
+}
 
 interface CheckoutItemProps {
   item: CartItem;
@@ -110,33 +128,18 @@ const Checkout = React.memo(() => {
 
   // Vytvoření Stripe Checkout Session a redirect
   const handleCheckout = useCallback(async () => {
+    if (!captchaToken) return; // tlačítko je bez ověření neaktivní
     setIsProcessing(true);
     setError(null);
     trackEvent(ANALYTICS_EVENTS.BEGIN_CHECKOUT, { items: itemCount, value: cartTotal });
 
     try {
-      // Přihlášení anonymního uživatele pokud není přihlášen
-      let userId: string | null | undefined = null;
-      const { data: { user } } = await supabase.auth.getUser();
-
-      if (!user) {
-        // Anonymní přihlášení pro guest checkout - vyžaduje Turnstile token
-        if (!captchaToken) {
-          setError('Počkej prosím na bezpečnostní ověření.');
-          setIsProcessing(false);
-          return;
-        }
-        const { data: anonData, error: anonError } = await supabase.auth.signInAnonymously({
-          options: { captchaToken },
-        });
-        if (anonError) {
-          console.error('Anonymous sign-in error:', anonError);
-        } else {
-          userId = anonData.user?.id;
-        }
-      } else {
-        userId = user.id;
-      }
+      await ensureUserId(captchaToken).catch((authError: unknown) => {
+        // Žádost o itinerář platí její vlastník, ostatní jde koupit i bez přihlášení.
+        const paysRequest = cartItems.some((item) => item.customItineraryRequestId);
+        if (paysRequest && isAuthRetryableFetchError(authError)) throw authError;
+        console.error('Anonymous sign-in error:', authError);
+      });
 
       // Příprava line_items pro Edge Function
       const lineItems = cartItems.map(item => ({
@@ -157,20 +160,17 @@ const Checkout = React.memo(() => {
           line_items: lineItems,
           success_url: successUrl,
           cancel_url: cancelUrl,
-          user_id: userId,
           billing,
           marketing_consent: marketingConsent,
           privacy_policy_version: PRIVACY_POLICY_VERSION,
         },
-      })) as { data: { url?: string } | null; error: { message?: string } | null };
+      })) as { data: { url?: string } | null; error: unknown };
 
-      if (fnError) {
-        // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-        throw new Error(fnError.message || 'Nepodařilo se vytvořit platební session');
-      }
-
-      if (!data?.url) {
-        throw new Error('Nepodařilo se získat URL pro platbu');
+      if (fnError || !data?.url) {
+        console.error('Checkout error:', fnError);
+        setError(await checkoutErrorText(fnError, cartItems));
+        setIsProcessing(false);
+        return;
       }
 
       // Redirect na Stripe Checkout
@@ -178,8 +178,11 @@ const Checkout = React.memo(() => {
 
     } catch (err) {
       console.error('Checkout error:', err);
-      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-      setError((err as { message?: string }).message || 'Nastala chyba při zpracování platby. Zkus to prosím znovu.');
+      setError(
+        isAuthRetryableFetchError(err)
+          ? 'Nepodařilo se spojit se serverem. Zkus to prosím znovu za minutu.'
+          : CHECKOUT_FAILED,
+      );
       setIsProcessing(false);
     }
   }, [cartItems, captchaToken, billing, marketingConsent, itemCount, cartTotal]);
