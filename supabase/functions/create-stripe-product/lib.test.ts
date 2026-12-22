@@ -14,10 +14,12 @@ const ROW = {
 };
 const PRICE = { id: "price_1", active: true, currency: "czk", product: "prod_1", unit_amount: 70000 };
 
-/** One products row and a Stripe account that remember what the sync did to them. */
+/** Two products rows and a Stripe account that remember what the sync did to them. */
 function setup(row: Partial<typeof ROW> = {}, price: Partial<typeof PRICE> = {}) {
   const world = {
     row: { ...ROW, ...row },
+    /** Same data under another ID: no sync of `row` may touch it. */
+    other: { ...ROW, ...row, id: "other" },
     prices: [{ ...PRICE, ...price }],
     /** Every write in order: "products.update", "db.update", … with its parameters. */
     // deno-lint-ignore no-explicit-any
@@ -79,13 +81,14 @@ function setup(row: Partial<typeof ROW> = {}, price: Partial<typeof PRICE> = {})
             world.beforeWrite(++attempts);
             const error = world.fail["db.update"] ?? null;
             // As in SQL: null never equals anything, it only matches "is".
-            const matches = filters.every(([column, operator, value]) =>
-              (operator === "is") === (value === null) && world.row[column as keyof typeof ROW] === value
+            const matching = [world.row, world.other].filter((row) =>
+              filters.every(([column, operator, value]) =>
+                (operator === "is") === (value === null) && row[column as keyof typeof ROW] === value
+              )
             );
-            if (error || !matches) return Promise.resolve({ data: error ? null : [], error });
+            if (error || matching.length === 0) return Promise.resolve({ data: error ? null : [], error });
             world.calls.push(["db.update", values]);
-            Object.assign(world.row, values);
-            return Promise.resolve({ data: [{ id: world.row.id }], error: null });
+            return Promise.resolve({ data: matching.map((row) => ({ ...Object.assign(row, values) })), error: null });
           },
         };
         return query;
@@ -188,6 +191,7 @@ Deno.test("a product without Stripe IDs gets a product and a price", async () =>
     stripe_price_id: "price_new",
     stripe_sync_error: null,
   });
+  assertEquals(world.other.stripe_product_id, null);
 });
 
 Deno.test("re-sync archives the old product only after the new IDs are stored", async () => {
@@ -254,6 +258,32 @@ Deno.test("a product that keeps changing fails the sync after the second try", a
   world.beforeWrite = (attempt) => Object.assign(world.row, { price: 900 + attempt });
   await assertRejects(() => sync(), Error, "changed again");
   assertEquals(names().includes("db.update"), false);
+});
+
+Deno.test("details saved during the sync reach Stripe last, with one repeat at most", async () => {
+  for (const [column, field] of [["title", "name"], ["description", "description"]]) {
+    const { world, sync, names } = setup();
+    world.beforeWrite = (attempt) => Object.assign(world.row, { [column]: `Text ${attempt}` });
+    assertEquals((await sync()).status, 200);
+    assertEquals(names(), ["products.update", "db.update", "products.update", "db.update"]);
+    assertEquals(world.calls[2][1][field], "Text 1");
+  }
+});
+
+Deno.test("details saved during a re-sync go to the new product, not to a third one", async () => {
+  const { world, sync, names } = setup();
+  world.beforeWrite = (attempt) =>
+    attempt === 1 && Object.assign(world.row, { gallery_images: [{ src: "https://x/g.jpg" }] });
+  await sync(true);
+  assertEquals(names(), [
+    "products.create",
+    "prices.create",
+    "db.update",
+    "products.update",
+    "products.update",
+    "db.update",
+  ]);
+  assertEquals([world.calls[4][1].id, world.calls[4][1].images], ["prod_new", ["https://x/g.jpg"]]);
 });
 
 Deno.test("bad requests do not reach Stripe", async () => {
