@@ -137,3 +137,18 @@ export function reviewInvitationScheduledAt(now: Date): string {
 export function reviewTokenExpiresAt(now: Date): string {
   return new Date(now.getTime() + REVIEW_TOKEN_TTL_DAYS * DAY_MS).toISOString();
 }
+
+/** Paid Stripe lines as order items; null when a line does not name one of our products. */
+export function readPaidLines(
+  lines: { quantity: number | null; amount_total: number; price: { metadata: Record<string, string> } | null }[],
+): OrderItemForRpc[] | null {
+  const items = lines.map((line) => {
+    const quantity = line.quantity ?? 1;
+    return {
+      product_id: line.price?.metadata.supabase_product_id ?? "",
+      quantity,
+      price_at_purchase: haleruToCzk(line.amount_total) / quantity,
+    };
+  });
+  return items.length > 0 && items.every((item) => item.product_id) ? items : null;
+}

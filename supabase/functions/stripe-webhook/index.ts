@@ -2,7 +2,7 @@
 // Supabase Edge Function: Stripe Webhook Handler
 // ================================================
 // Zpracovává webhook události od Stripe:
-// - checkout.session.completed
+// - checkout.session.completed, checkout.session.async_payment_succeeded
 // - Vytváří objednávky v databázi
 // - Generuje download tokeny pro PDF
 // ================================================
@@ -19,10 +19,12 @@ import {
   buildAdminOrderUrl,
   computeOrderTotal,
   haleruToCzk,
+  readPaidLines,
   reviewInvitationScheduledAt,
   reviewTokenExpiresAt,
 } from "./lib.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
+import { reportProblem } from "../_shared/sentry.ts";
 import { makeEcomailClient, getEcomailListId } from "../_shared/ecomail/config.ts";
 import { syncCustomerToEcomail } from "../_shared/ecomail/syncCustomer.ts";
 import { logInfo, logWarn, logError, maskEmail } from "../_shared/log.ts";
@@ -54,12 +56,18 @@ function generateToken(length: number = 32): string {
   return token;
 }
 
-serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
+/** Kontext od serveEdge zúžený na to, co handler používá (serveEdge typuje ctx jako any). */
+export interface StripeWebhookCtx {
+  supabaseAdmin: SupabaseClient<Database>;
+}
+
+export async function handleStripeWebhook(req: Request, ctx: StripeWebhookCtx): Promise<Response> {
   // Stripe posílá POST requesty
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
   }
 
+  let eventId: string | undefined; // zná ho až ověřená událost, potřebuje ho i catch
   try {
     // Získání těla požadavku jako text pro ověření signatury
     const body = await req.text();
@@ -86,6 +94,7 @@ serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
       });
     }
 
+    eventId = event.id;
     logInfo("webhook_event_received", { event_type: event.type, event_id: event.id });
 
     // Supabase klient s privilegovaným (secret) klíčem pro bypass RLS —
@@ -94,12 +103,13 @@ serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
     const supabase = ctx.supabaseAdmin;
 
     // Zpracování různých typů událostí
-    let result: { success: boolean; error?: string; orderId?: string; retryable?: boolean } = { success: true };
+    let result: EventResult = { success: true };
 
     switch (event.type) {
-      case "checkout.session.completed": {
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded": {
         const session = event.data.object as Stripe.Checkout.Session;
-        result = await handleCheckoutCompleted(supabase, session);
+        result = await handleCheckoutCompleted(supabase, session.id, event.id);
         break;
       }
 
@@ -142,11 +152,8 @@ serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
             // Transient DB error (unavailable, timeout, ...) — let Stripe retry.
             // Safe to retry: refund email is idempotent via refund_email_sent_at
             // + Resend idempotencyKey, and storno faktura has its own idempotency.
-            result = {
-              success: false,
-              retryable: true,
-              error: `Failed to update order on refund: ${updateError.message}`,
-            };
+            logError("refund_order_update_failed", { message: updateError.message });
+            result = { success: false, error: "refund_update_failed" };
           }
           break;
         }
@@ -227,23 +234,15 @@ serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
         logInfo("webhook_unhandled_event_type", { event_type: event.type });
     }
 
-    // Pokud se order nevytvořil, rozlišujeme retryable vs permanent chyby
+    // 500, aby Stripe událost opakoval, a hlášení s ID události. ID checkout session do hlášení
+    // nepatří: je to přístupový údaj k objednávce (viz get-order-by-session v config.toml).
     if (!result.success) {
-      logError("webhook_processing_failed", { error: result.error, retryable: result.retryable });
-      if (result.retryable) {
-        // Retryable chyba (DB dočasně nedostupná, timeout) - vrátit 500 aby Stripe opakoval
-        return new Response(
-          JSON.stringify({ received: true, error: "Dočasná chyba, zkuste znovu" }),
-          { status: 500, headers: { "Content-Type": "application/json" } }
-        );
-      } else {
-        // Permanentní chyba (nevalidní data, produkt neexistuje) - vrátit 200 aby Stripe neopakoval
-        logError("webhook_permanent_error_no_retry", { error: result.error });
-        return new Response(
-          JSON.stringify({ received: true, error: "Permanentní chyba zpracování" }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
+      logError("webhook_processing_failed", { error: result.error, event_id: event.id });
+      await reportProblem(`webhook_failed: ${result.error}`, { fn: "stripe-webhook", stripe_event_id: event.id });
+      return new Response(
+        JSON.stringify({ received: true, error: "Dočasná chyba, zkuste znovu" }),
+        { status: 500, headers: { "Content-Type": "application/json" } }
+      );
     }
 
     return new Response(JSON.stringify({ received: true, orderId: result.orderId }), {
@@ -251,7 +250,8 @@ serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
       headers: { "Content-Type": "application/json" },
     });
   } catch (error) {
-    logError("webhook_processing_error", { error: String(error) });
+    logError("webhook_processing_error", { error: String(error), event_id: eventId });
+    if (eventId) await reportProblem("webhook_failed: unexpected", { fn: "stripe-webhook", stripe_event_id: eventId });
     return new Response(
       JSON.stringify({
         error: "Interní chyba serveru",
@@ -259,7 +259,9 @@ serveEdge({ auth: "none", fnName: "stripe-webhook" }, async (req, ctx) => {
       { status: 500, headers: { "Content-Type": "application/json" } }
     );
   }
-});
+}
+
+serveEdge({ auth: "none", fnName: "stripe-webhook" }, handleStripeWebhook);
 
 // Send PaymentFailed email for a failed PaymentIntent. We look up the
 // Checkout Session by PI to recover the customer's email + name, because
@@ -350,24 +352,60 @@ async function syncOrderToEcomail(
   }
 }
 
-// Zpracování úspěšně dokončené checkout session
+type EventResult = { success: true; orderId?: string } | { success: false; error: string };
+
+// Vytvoří objednávku ze zaplacené checkout session. Co se zaplatilo a za kolik, určují jen
+// řádky platby ve Stripe.
 async function handleCheckoutCompleted(
   supabase: SupabaseClient<Database>,
-  session: Stripe.Checkout.Session
-): Promise<{ success: boolean; error?: string; orderId?: string; retryable?: boolean }> {
-  logInfo("checkout_processing_started", { session_id: session.id });
+  sessionId: string,
+  eventId: string,
+): Promise<EventResult> {
+  logInfo("checkout_processing_started", { session_id: sessionId });
+
+  // Událost je snímek z doby odeslání; rozhoduje dnešní stav platby
+  // (https://docs.stripe.com/checkout/fulfillment).
+  let session: Stripe.Checkout.Session;
+  try {
+    session = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["payment_intent.latest_charge"],
+    });
+  } catch (error) {
+    logError("checkout_session_load_failed", { session_id: sessionId, error: String(error) });
+    return { success: false, error: "session_load_failed" };
+  }
+
+  if (session.payment_status === "unpaid") {
+    // Opožděná platba: objednávku založí až checkout.session.async_payment_succeeded.
+    logInfo("checkout_not_paid_yet", { session_id: sessionId });
+    return { success: true };
+  }
+  const paymentIntent = session.payment_intent as Stripe.PaymentIntent | null;
+  if (session.payment_status !== "paid" || !paymentIntent) {
+    // Objednávka za 0 Kč nemá platbu, podle které RPC pozná opakování. Pokladna ji nenabízí.
+    logError("checkout_without_payment", { session_id: sessionId });
+    await reportProblem("checkout_without_payment", { fn: "stripe-webhook", stripe_event_id: eventId });
+    return { success: true };
+  }
+  if ((paymentIntent.latest_charge as Stripe.Charge | null)?.refunded) {
+    logInfo("checkout_already_refunded", { session_id: sessionId });
+    return { success: true };
+  }
+
   logInfo("checkout_session_metadata", {
-    product_ids: session.metadata?.product_ids,
     user: session.metadata?.supabase_user_id || "anonymous",
     custom_requests: session.metadata?.custom_requests || "none",
   });
-  logInfo("checkout_payment_intent", { payment_intent: session.payment_intent });
   logInfo("checkout_customer_email_domain", { domain: maskEmail(session.customer_details?.email ?? "") });
 
   // Získání metadata
   const metadata = session.metadata || {};
-  let productIds = metadata.product_ids?.split(",").filter(Boolean) || [];
-  const supabaseUserId = metadata.supabase_user_id || null;
+  let supabaseUserId = metadata.supabase_user_id || null;
+  if (supabaseUserId) {
+    // Anonymního uživatele bez objednávek maže noční úklid. Zaplacená objednávka pak vznikne bez něj.
+    const { error } = await supabase.auth.admin.getUserById(supabaseUserId);
+    if (error?.code === "user_not_found") supabaseUserId = null;
+  }
   const customerName =
     metadata.customer_name ||
     session.customer_details?.name ||
@@ -395,35 +433,23 @@ async function handleCheckoutCompleted(
     }
   }
 
-  // Pokud nemáme product_ids z metadata, zkusíme je získat z line_items
-  if (productIds.length === 0) {
-    logInfo("checkout_no_product_ids_metadata_fallback_line_items");
-    try {
-      const lineItems = await stripe.checkout.sessions.listLineItems(session.id, {
-        expand: ["data.price.product"],
-      });
-
-      logInfo("checkout_line_items_found", { count: lineItems.data.length });
-
-      // Získat supabase_product_id z metadata produktů
-      for (const item of lineItems.data) {
-        const product = item.price?.product as Stripe.Product;
-        logInfo("checkout_line_item_product", { product_id: product?.id, metadata: product?.metadata });
-        if (product?.metadata?.supabase_product_id) {
-          productIds.push(product.metadata.supabase_product_id);
-        }
-      }
-      logInfo("checkout_product_ids_extracted", { product_ids: productIds });
-    } catch (lineItemsError) {
-      logError("checkout_fetch_line_items_failed", { error: String(lineItemsError) });
+  let paidLines: ReturnType<typeof readPaidLines>;
+  try {
+    const { data } = await stripe.checkout.sessions.listLineItems(sessionId, { limit: 100 });
+    paidLines = readPaidLines(data);
+  } catch (error) {
+    logError("checkout_line_items_load_failed", { session_id: sessionId, error: String(error) });
+    return { success: false, error: "line_items_load_failed" };
+  }
+  if (!paidLines) {
+    // is_company zapisuje pokladna vždy; bez něj session vznikla jinde (např. Payment Link).
+    if (metadata.is_company === undefined) {
+      logInfo("checkout_foreign_session_ignored", { session_id: sessionId });
+      return { success: true };
     }
+    return { success: false, error: "line_without_product" };
   }
-
-  if (productIds.length === 0) {
-    const error = "No product_ids found in session metadata or line_items";
-    logError("checkout_no_product_ids", { error });
-    return { success: false, error, retryable: false };
-  }
+  const productIds = paidLines.map((line) => line.product_id);
 
   // Idempotence řeší atomicky RPC create_order_with_items přes ON CONFLICT
   // na stripe_payment_id - žádná předběžná kontrola tu není, aby retry
@@ -433,21 +459,18 @@ async function handleCheckoutCompleted(
   logInfo("checkout_loading_products", { product_ids: productIds });
   const { data: products, error: productsError } = await supabase
     .from("products")
-    .select("id, title, price, vat_rate, pdf_url, slug, stripe_price_id")
+    .select("id, title, price, vat_rate, pdf_url, slug")
     .in("id", productIds);
 
   logInfo("checkout_products_query_result", { products, error: productsError });
 
   if (productsError) {
-    const error = `Failed to load products: ${JSON.stringify(productsError)}`;
-    logError("checkout_load_products_failed", { error });
-    return { success: false, error, retryable: true };
+    return { success: false, error: "products_load_failed" };
   }
 
-  if (!products || products.length === 0) {
-    const error = `No products found for IDs: ${productIds.join(", ")}`;
-    logError("checkout_no_products_found", { error, product_ids: productIds });
-    return { success: false, error, retryable: false };
+  const productById = new Map(products.map((product) => [product.id, product]));
+  if (productIds.some((id) => !productById.has(id))) {
+    return { success: false, error: "product_missing" };
   }
 
   // Hledání nebo vytvoření zákazníka
@@ -516,37 +539,12 @@ async function handleCheckoutCompleted(
   // Výpočet celkové částky
   const totalAmount = computeOrderTotal(session, products);
 
-  // Načtení Stripe line items pro správné quantity a zaplacené ceny
-  let stripeLineItems: Stripe.LineItem[] = [];
-  try {
-    const lineItemsResponse = await stripe.checkout.sessions.listLineItems(session.id);
-    stripeLineItems = lineItemsResponse.data;
-    logInfo("checkout_stripe_line_items_loaded", { count: stripeLineItems.length });
-  } catch (lineItemsError) {
-    logError("checkout_fetch_stripe_line_items_failed", { error: String(lineItemsError) });
-  }
-
-  // Sestavení položek pro RPC (kvantita a cena z Stripe line items)
-  const orderItems = products.map(
-    (product) => {
-      const stripeItem = stripeLineItems.find(
-        (item) => item.price?.id === product.stripe_price_id
-      );
-      const quantity = stripeItem?.quantity ?? 1;
-      // amount_total je celková cena za položku v haléřích (quantity * jednotková cena)
-      const paidAmount = stripeItem ? haleruToCzk(stripeItem.amount_total) : product.price;
-      const pricePerUnit = paidAmount / quantity;
-
-      return {
-        product_id: product.id,
-        quantity,
-        price_at_purchase: pricePerUnit,
-        vat_rate_at_purchase: product.vat_rate || 21.0,
-        // Propojení s konkrétním záznamem custom_itinerary_requests podle product_id
-        custom_itinerary_request_id: customRequestsMapping[product.id] || null,
-      };
-    }
-  );
+  const orderItems = paidLines.map((line) => ({
+    ...line,
+    vat_rate_at_purchase: productById.get(line.product_id)?.vat_rate || 21.0,
+    // Propojení s konkrétním záznamem custom_itinerary_requests podle product_id
+    custom_itinerary_request_id: customRequestsMapping[line.product_id] || null,
+  }));
 
   // Download token generujeme jen pokud je v objednávce alespoň jeden produkt s PDF
   const hasProductsWithPdf = products.some(
@@ -561,7 +559,7 @@ async function handleCheckoutCompleted(
   // RPC je idempotentní podle stripe_payment_id, retry vždy konverguje
   // do stejného finálního stavu.
   const payload = {
-    stripe_payment_id: session.payment_intent as string,
+    stripe_payment_id: paymentIntent.id,
     auth_user_id: supabaseUserId,
     customer_id: customerId,
     customer_email: customerEmail,
@@ -584,17 +582,20 @@ async function handleCheckoutCompleted(
     { p_payload: payload }
   );
 
-  if (rpcError) {
-    const error = `create_order_with_items RPC failed: ${JSON.stringify(rpcError)}`;
-    logError("checkout_create_order_rpc_failed", { error });
-    return { success: false, error, retryable: true };
-  }
-
   // RPC `create_order_with_items` vrací `Json` (viz database.types.ts) — narrow
-  // na očekávaný tvar { order_id, was_created }. Runtime přístup nezměněn.
-  const rpc = rpcResult as { order_id?: string; was_created?: boolean } | null;
-  const orderId = rpc?.order_id as string;
-  const wasCreated = rpc?.was_created as boolean;
+  // na očekávaný tvar.
+  const rpc = rpcResult as { order_id: string; was_created: boolean; linked_request_ids?: string[] } | null;
+  if (rpcError || !rpc?.order_id) {
+    logError("checkout_create_order_rpc_failed", { error: rpcError });
+    return { success: false, error: "order_rpc_failed" };
+  }
+  const { order_id: orderId, was_created: wasCreated } = rpc;
+
+  // Itinerář pro e-maily je jen žádost, kterou databáze opravdu propojila.
+  const linked = new Set(rpc.linked_request_ids);
+  const linkedRequests = Object.fromEntries(
+    Object.entries(customRequestsMapping).filter(([, requestId]) => linked.has(requestId)),
+  );
   logInfo("checkout_processing_completed", {
     session_id: session.id,
     order_id: orderId,
@@ -621,7 +622,7 @@ async function handleCheckoutCompleted(
       products,
       orderItems,
       productIds,
-      customRequestsMapping,
+      customRequestsMapping: linkedRequests,
       downloadToken: downloadTokenString,
       metadata: metadata as Record<string, string>,
     });
@@ -631,6 +632,12 @@ async function handleCheckoutCompleted(
     } else {
       await followUps; // lokální deno test / functions serve fallback
     }
+  }
+
+  // Až po naplánování follow-upů: hlášení čeká na odeslání a nesmí je zdržet.
+  if (Object.keys(linkedRequests).length < Object.keys(customRequestsMapping).length) {
+    logError("checkout_request_not_linked", { order_id: orderId });
+    await reportProblem("checkout_request_not_linked", { fn: "stripe-webhook", stripe_event_id: eventId });
   }
 
   return { success: true, orderId };

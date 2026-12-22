@@ -60,5 +60,15 @@ export function withSentry(handler: Handler, fnName: string): (req: Request) => 
   };
 }
 
+// Reports a problem that a 2xx answer hides, or for which "returned 500" does not say what it
+// concerns. Tags go straight to the event: with `defaultIntegrations: false` the SDK has no async
+// context, so scope tags would leak into later events of the same isolate. The fingerprint is
+// ours, because the default grouping goes by the stack trace and would join different problems.
+export async function reportProblem(message: string, tags: Record<string, string>): Promise<void> {
+  if (!ensureInit()) return;
+  Sentry.captureMessage(message, { level: "error", tags, fingerprint: [message, ...Object.values(tags)] });
+  await Sentry.flush(2000); // see withSentry
+}
+
 // Re-exported for manual captures in edge functions that need finer control.
 export { Sentry };
