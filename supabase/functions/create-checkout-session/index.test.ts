@@ -75,7 +75,7 @@ const supabaseAdmin = createClient("http://supabase.test", "fake", { auth: { per
 
 type Item = { product_id: string; quantity?: number; custom_itinerary_request_id?: string };
 
-async function checkout(line_items: Item[], { user = USER as string | null, mode = user ? "user" : "publishable", body = {} } = {}) {
+async function checkout(line_items: Item[], { user = USER, mode = user ? "user" : "publishable", body = {} }: { user?: string | null; mode?: string; body?: Record<string, unknown> } = {}) {
   sessions = [];
   const res = await handleCreateCheckoutSession(
     new Request("http://localhost/create-checkout-session", {
