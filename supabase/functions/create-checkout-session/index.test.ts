@@ -22,6 +22,14 @@ const PRODUCTS = [
   { id: ITINERARY, title: "Itinerář na míru", slug: "itinerar-na-miru", stripe_price_id: "price_itinerary", is_active: true, is_deleted: false },
 ];
 
+const BILLING = {
+  company_ico: "12345678",
+  company_dic: "CZ12345678",
+  company_name: "Firma s.r.o.",
+  billing_street: "Ulice 1",
+  billing_city: "Praha",
+  billing_zip: "11000",
+};
 const VERIFY_AGAIN = "Žádost o itinerář se nepodařilo ověřit. Vyplň prosím dotazník znovu.";
 const ALREADY_PAID = "Tahle žádost o itinerář už je zaplacená nebo uzavřená.";
 
@@ -130,6 +138,14 @@ Deno.test("incomplete billing fields are refused in Czech", async () => {
   await assertRefused("Vyplň prosím všechny fakturační údaje.", [{ product_id: GUIDE }], {
     body: { billing: { is_company: true } },
   });
+  for (const field of ["company_ico", "company_name", "billing_street", "billing_city", "billing_zip"]) {
+    await assertRefused("Vyplň prosím všechny fakturační údaje.", [{ product_id: GUIDE }], {
+      body: { billing: { is_company: true, ...BILLING, [field]: "" } },
+    });
+  }
+  const { company_dic: _, ...withoutDic } = BILLING; // DIČ je nepovinné
+  const { status } = await checkout([{ product_id: GUIDE }], { body: { billing: { is_company: true, ...withoutDic } } });
+  assertEquals(status, 200);
 });
 
 Deno.test("the caller's own open request passes", async () => {
@@ -187,16 +203,8 @@ Deno.test("too many requests answer 429 without a payment", async () => {
 });
 
 Deno.test("the billing fields of a company reach the metadata", async () => {
-  const billing = {
-    company_ico: "12345678",
-    company_dic: "CZ12345678",
-    company_name: "Firma s.r.o.",
-    billing_street: "Ulice 1",
-    billing_city: "Praha",
-    billing_zip: "11000",
-  };
-  await checkout([{ product_id: GUIDE }], { body: { billing: { is_company: true, ...billing } } });
-  for (const [name, value] of Object.entries({ is_company: "true", ...billing })) {
+  await checkout([{ product_id: GUIDE }], { body: { billing: { is_company: true, ...BILLING } } });
+  for (const [name, value] of Object.entries({ is_company: "true", ...BILLING })) {
     assertEquals(sessions[0].get(`metadata[${name}]`), value);
   }
 });
