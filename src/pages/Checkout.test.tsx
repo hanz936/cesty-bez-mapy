@@ -1,5 +1,5 @@
 import { AuthApiError, AuthRetryableFetchError, FunctionsFetchError, FunctionsHttpError } from '@supabase/supabase-js';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useEffect, type ReactElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -59,7 +59,27 @@ afterEach(() => {
 it.each([400, 429])('shows the text of the server for %i', async (status) => {
   invoke.mockResolvedValue(refused(status, JSON.stringify({ error: 'Věta pro zákazníka.' })));
   await pay();
-  expect(await screen.findByText('Věta pro zákazníka.')).toBeInTheDocument();
+  const alert = screen.getByRole('alert');
+  await waitFor(() => expect(alert).toHaveTextContent('Věta pro zákazníka.'));
+  expect(alert.nextElementSibling).toBe(screen.getByRole('button', { name: /zaplatit/i }));
+});
+
+it('clears the old refusal when the customer tries again', async () => {
+  invoke.mockResolvedValueOnce(refused(400, JSON.stringify({ error: 'Věta pro zákazníka.' })));
+  invoke.mockReturnValue(new Promise(() => undefined));
+  await pay();
+  await screen.findByText('Věta pro zákazníka.');
+  fireEvent.click(screen.getByRole('button', { name: /zaplatit/i }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText('Věta pro zákazníka.')).not.toBeInTheDocument();
+});
+
+it('leaves the identity of the customer to the token', async () => {
+  invoke.mockResolvedValue(refused(400, '{}'));
+  await pay();
+  await screen.findByText(FALLBACK);
+  expect(invoke.mock.calls[0][1]).toHaveProperty('body.line_items');
+  expect(invoke.mock.calls[0][1]).not.toHaveProperty('body.user_id');
 });
 
 it('names the products that are no longer sold', async () => {
@@ -83,12 +103,26 @@ it.each([
   expect(screen.getByRole('button', { name: /zaplatit/i })).toBeEnabled();
 });
 
-it('asks to try again later when the owner of a paid request cannot be verified', async () => {
-  localStorage.setItem('cbm_cart', JSON.stringify([{ ...item('itinerary', 'Itinerář'), customItineraryRequestId: 'request' }]));
+const itinerary = { ...item('itinerary', 'Itinerář'), customItineraryRequestId: 'request' };
+
+it.each([
+  ['alone', [itinerary]],
+  ['next to a guide', [item('guide', 'Toskánsko'), itinerary]],
+])('asks to try again later when the owner of a paid request cannot be verified, %s', async (_case, cart) => {
+  localStorage.setItem('cbm_cart', JSON.stringify(cart));
   ensureUserId.mockRejectedValue(new AuthRetryableFetchError('Failed to fetch', 0));
   await pay();
   expect(await screen.findByText('Nepodařilo se spojit se serverem. Zkus to prosím znovu za minutu.')).toBeInTheDocument();
   expect(invoke).not.toHaveBeenCalled();
+});
+
+it('leaves a refused sign-in of a paid request to the server', async () => {
+  localStorage.setItem('cbm_cart', JSON.stringify([itinerary]));
+  ensureUserId.mockRejectedValue(new AuthApiError('captcha failed', 400, 'captcha_failed'));
+  invoke.mockResolvedValue(refused(400, JSON.stringify({ error: 'Věta pro zákazníka.' })));
+  await pay();
+  expect(await screen.findByText('Věta pro zákazníka.')).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledOnce();
 });
 
 it.each([

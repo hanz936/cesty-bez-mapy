@@ -138,7 +138,7 @@ const Checkout = React.memo(() => {
         // Žádost o itinerář platí její vlastník, ostatní jde koupit i bez přihlášení.
         const paysRequest = cartItems.some((item) => item.customItineraryRequestId);
         if (paysRequest && isAuthRetryableFetchError(authError)) throw authError;
-        console.error('Anonymous sign-in error:', authError);
+        console.error('Customer session error:', authError);
       });
 
       // Příprava line_items pro Edge Function
@@ -167,7 +167,7 @@ const Checkout = React.memo(() => {
       })) as { data: { url?: string } | null; error: unknown };
 
       if (fnError || !data?.url) {
-        console.error('Checkout error:', fnError);
+        console.error('Checkout error:', fnError ?? 'missing url');
         setError(await checkoutErrorText(fnError, cartItems));
         setIsProcessing(false);
         return;
@@ -286,13 +286,6 @@ const Checkout = React.memo(() => {
                 </div>
               </div>
 
-              {/* Error message */}
-              {error && (
-                <div className="p-4 mb-6 bg-red-50 border border-red-200 rounded-lg">
-                  <p className="text-red-600 text-sm">{error}</p>
-                </div>
-              )}
-
               {/* Info o Stripe */}
               <div className="flex items-start gap-3 p-4 mb-6 bg-blue-50 border border-blue-200 rounded-lg">
                 <svg className="w-5 h-5 text-blue-600 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -320,6 +313,15 @@ const Checkout = React.memo(() => {
                 onExpire={() => setCaptchaToken(null)}
                 onError={() => setCaptchaToken(null)}
               />
+
+              {/* Obal je na stránce vždy: čtečka ohlásí jen změnu obsahu už existující oblasti */}
+              <div role="alert">
+                {error && (
+                  <div className="p-4 mb-6 bg-red-50 border border-red-200 rounded-lg">
+                    <p className="text-red-600 text-sm">{error}</p>
+                  </div>
+                )}
+              </div>
 
               {/* Platební tlačítko */}
               <Button
