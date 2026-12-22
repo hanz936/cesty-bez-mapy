@@ -63,6 +63,7 @@ interface CreateCheckoutRequest {
 
 // Jen malá písmena, jak ID vrací databáze: webhook podle něj pozná propojenou žádost.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ITINERARY_SLUG = "itinerar-na-miru";
 
 // Pokladna přijme jen vlastní, dosud nezaplacenou žádost u itineráře na míru.
 async function checkItineraryRequest(
@@ -72,7 +73,7 @@ async function checkItineraryRequest(
   userId: string | null,
 ): Promise<{ message: string; status: number } | null> {
   const invalid = { message: "Žádost o itinerář se nepodařilo ověřit. Vyplň prosím dotazník znovu.", status: 400 };
-  if (!userId || slug !== "itinerar-na-miru" || typeof requestId !== "string" || !UUID_RE.test(requestId)) return invalid;
+  if (!userId || slug !== ITINERARY_SLUG || typeof requestId !== "string" || !UUID_RE.test(requestId)) return invalid;
   const { data: request, error } = await supabase
     .from("custom_itinerary_requests")
     .select("status, order_items(id)")
@@ -257,9 +258,10 @@ export async function handleCreateCheckoutSession(req: Request, ctx: CreateCheck
     // order_items s původním záznamem v custom_itinerary_requests.
     const customRequestsMapping: Record<string, string> = {};
     for (const item of line_items) {
-      const requestId = item.custom_itinerary_request_id;
-      if (!requestId) continue;
+      const requestId = item.custom_itinerary_request_id ?? "";
       const product = products.find((p) => p.id === item.product_id);
+      // Itinerář nejde dodat bez žádosti, takže bez ní projde jen jiný produkt.
+      if (!requestId && product?.slug !== ITINERARY_SLUG) continue;
       const refusal = await checkItineraryRequest(supabase, requestId, product?.slug, userId);
       if (refusal) return jsonResponse({ error: refusal.message }, refusal.status, {});
       customRequestsMapping[item.product_id] = requestId;
