@@ -100,6 +100,7 @@ VITE_DEBUG=true
 - [CartContext.jsx](src/contexts/CartContext.jsx) - Stav košíku s localStorage persistencí
 - [supabase.ts](src/lib/supabase.ts) - Supabase klient
 - [authRequestTimeout.ts](src/lib/authRequestTimeout.ts) - limit 15 s pro požadavky na `/auth/v1/` (v `supabase.ts` předaný jako `global.fetch`); bez něj by visící anonymní přihlášení nechalo checkout a formulář na míru čekat donekonečna
+- [ensureUserId.ts](src/lib/ensureUserId.ts) - najde session zákazníka, bez ní ho anonymně přihlásí (checkout i formulář na míru); po výpadku sítě session nenahradí novou
 - [routes.js](src/constants/routes.js) - Definice všech rout (ROUTES objekt)
 - [vite.config.js](vite.config.js) - Build konfigurace, aliasy, chunk splitting
 - Database naming standard: [supabase/CONVENTIONS.md](supabase/CONVENTIONS.md) — vynucováno pgTAP lint guardem
@@ -137,7 +138,7 @@ Veřejné formuláře a anonymní auth jsou chráněné Cloudflare Turnstile (ma
 
 Chráněné submission flows:
 - `Contact.jsx` + `Collaboration.jsx` → POST na `submit-contact-form` Edge Function → INSERT do `contact_messages`
-- `Checkout.jsx` → `signInAnonymously({ options: { captchaToken } })` před vytvořením orderu
+- `Checkout.tsx` + `CustomItineraryForm.tsx` → `ensureUserId(captchaToken)`, který bez session volá `signInAnonymously({ options: { captchaToken } })`
 - `CustomItineraryForm.jsx` → widget jen na posledním wizard stepu (token freshness; 5min TTL)
 
 ## Deployment
