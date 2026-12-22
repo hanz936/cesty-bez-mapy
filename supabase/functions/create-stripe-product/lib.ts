@@ -100,7 +100,7 @@ export async function syncProduct(
     .eq("id", row.id)
     .eq("price", row.price)
     .filter("stripe_product_id", row.stripe_product_id ? "eq" : "is", row.stripe_product_id)
-    .select("id");
+    .select("title, description, image_url, gallery_images");
   if (writeError) throw new Error(`Stripe IDs write failed: ${writeError.message}`);
 
   if (written.length === 0) {
@@ -121,6 +121,12 @@ export async function syncProduct(
       });
     }
   }
+
+  // Saved again meanwhile: our older details may have reached Stripe last.
+  const [saved] = written;
+  const changed = saved.title !== row.title || saved.description !== row.description ||
+    String(buildStripeImageUrls(saved)) !== String(images);
+  if (changed && !retried) return syncProduct(db, stripe, { product_id }, true);
 
   return jsonResponse({ success: true, ...ids }, 200, {});
 }
