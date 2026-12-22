@@ -64,7 +64,7 @@ interface CreateCheckoutRequest {
 // Jen malá písmena, jak ID vrací databáze: webhook podle něj pozná propojenou žádost.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-// Žádost smí zaplatit jen její vlastník, jen jednou a jen u itineráře na míru.
+// Pokladna přijme jen vlastní, dosud nezaplacenou žádost u itineráře na míru.
 async function checkItineraryRequest(
   supabase: SupabaseClient<Database>,
   requestId: string,
@@ -72,7 +72,7 @@ async function checkItineraryRequest(
   userId: string | null,
 ): Promise<{ message: string; status: number } | null> {
   const invalid = { message: "Žádost o itinerář se nepodařilo ověřit. Vyplň prosím dotazník znovu.", status: 400 };
-  if (!userId || slug !== "itinerar-na-miru" || !UUID_RE.test(requestId)) return invalid;
+  if (!userId || slug !== "itinerar-na-miru" || typeof requestId !== "string" || !UUID_RE.test(requestId)) return invalid;
   const { data: request, error } = await supabase
     .from("custom_itinerary_requests")
     .select("status, order_items(id)")
