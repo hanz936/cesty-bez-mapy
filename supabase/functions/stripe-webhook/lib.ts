@@ -138,7 +138,7 @@ export function reviewTokenExpiresAt(now: Date): string {
   return new Date(now.getTime() + REVIEW_TOKEN_TTL_DAYS * DAY_MS).toISOString();
 }
 
-/** Paid Stripe lines as order items; null when a line does not name one of our products. */
+/** Paid Stripe lines as order items; null when there is no line or one carries no product ID. */
 export function readPaidLines(
   lines: { quantity: number | null; amount_total: number; price: { metadata: Record<string, string> } | null }[],
 ): OrderItemForRpc[] | null {

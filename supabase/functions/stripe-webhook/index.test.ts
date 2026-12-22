@@ -11,18 +11,20 @@ const ITINERARY = "33333333-3333-4333-8333-333333333333";
 const USER = "a0000000-0000-4000-8000-000000000001";
 const REQUEST = "d0000000-0000-4000-8000-00000000000a";
 const SECRET = "whsec_test";
+const GUIDES = Array.from({ length: 12 }, (_, i) => `44444444-4444-4444-8444-${String(i).padStart(12, "0")}`);
 
 const PRODUCTS = [
   { id: GUIDE, title: "Průvodce", price: 100, vat_rate: 21, pdf_url: "guide.pdf", slug: "pruvodce", is_active: true },
-  { id: RETIRED, title: "Vyřazený", price: 1490, vat_rate: 21, pdf_url: "retired.pdf", slug: "vyrazeny", is_active: false },
+  { id: RETIRED, title: "Vyřazený", price: 1490, vat_rate: 12, pdf_url: "retired.pdf", slug: "vyrazeny", is_active: false },
   { id: ITINERARY, title: "Itinerář na míru", price: 999, vat_rate: 21, pdf_url: null, slug: "itinerar-na-miru", is_active: true },
+  ...GUIDES.map((id) => ({ id, title: "Díl", price: 100, vat_rate: 21, pdf_url: null, slug: "dil", is_active: true })),
 ];
 
-const line = (productId: string | null, czk: number, quantity = 1) => ({
+const line = (productId: string | null, czk: number, quantity = 1, priceId = "price_1") => ({
   id: "li_1",
   quantity,
   amount_total: czk * 100,
-  price: { id: "price_1", metadata: productId ? { supabase_product_id: productId } : {} },
+  price: { id: priceId, metadata: productId ? { supabase_product_id: productId } : {} },
 });
 
 const DEFAULTS = {
@@ -34,6 +36,8 @@ const DEFAULTS = {
   lines: [line(GUIDE, 100)],
   refunded: false,
   stripeFails: "" as "" | "session" | "lines",
+  productsFail: false,
+  orderMissing: false, // vrácená platba bez objednávky
   user: "exists" as "exists" | "deleted" | "unavailable",
   rpc: { status: 200, body: { order_id: "order-1", was_created: true, linked_request_ids: [] as string[] } as unknown },
 };
@@ -42,6 +46,8 @@ let state = DEFAULTS;
 let orders: any[] = [];
 let mails: string[] = [];
 let reports: string[] = [];
+// deno-lint-ignore no-explicit-any
+let errorLogs: any[] = [];
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -97,11 +103,14 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     return json(state.rpc.body, state.rpc.status);
   }
   if (url.pathname.endsWith("/products")) {
+    if (state.productsFail) return json({ message: "boom" }, 500);
     return json(PRODUCTS.filter((p) =>
       url.searchParams.get("id")?.includes(p.id) && (p.is_active || !url.searchParams.has("is_active"))
     ));
   }
-  if (url.pathname.endsWith("/orders") && state.type === "charge.refunded") return json({ message: "boom" }, 500);
+  if (url.pathname.endsWith("/orders") && state.type === "charge.refunded") {
+    return state.orderMissing ? json({ code: "PGRST116", message: "no rows" }, 406) : json({ message: "boom" }, 500);
+  }
   if (url.pathname.endsWith("/customers")) return json({ id: "customer-1", name: "Jana", email: "customer@example.com" });
   return json([]);
 }
@@ -125,6 +134,7 @@ async function deliver(overrides: Partial<typeof DEFAULTS> = {}): Promise<number
   orders = [];
   mails = [];
   reports = [];
+  errorLogs = [];
   const body = JSON.stringify({
     id: "evt_1",
     object: "event",
@@ -132,12 +142,20 @@ async function deliver(overrides: Partial<typeof DEFAULTS> = {}): Promise<number
     data: { object: { ...currentSession(), ...state.event } },
   });
   const signature = await stripe.webhooks.generateTestHeaderStringAsync({ payload: body, secret: SECRET });
-  const res = await handleStripeWebhook(
-    new Request("http://localhost/stripe-webhook", { method: "POST", body, headers: { "stripe-signature": signature } }),
-    ctx,
-  );
-  await res.body?.cancel();
-  return res.status;
+  const request = new Request("http://localhost/stripe-webhook", {
+    method: "POST",
+    body,
+    headers: { "stripe-signature": signature },
+  });
+  const consoleError = console.error;
+  console.error = (entry: string) => errorLogs.push(JSON.parse(entry));
+  try {
+    const res = await handleStripeWebhook(request, ctx);
+    await res.body?.cancel();
+    return res.status;
+  } finally {
+    console.error = consoleError;
+  }
 }
 
 /** Hlášení do Sentry: nese ID události, nikdy ID session. */
@@ -172,12 +190,13 @@ Deno.test("quantity and price are the paid ones even after a price change", asyn
 Deno.test("a product no longer on sale is delivered when it was paid", async () => {
   assertEquals(await deliver({ lines: [line(RETIRED, 1490)] }), 200);
   assertEquals(orders[0].items[0].product_id, RETIRED);
+  assertEquals(orders[0].items[0].vat_rate_at_purchase, 12);
   assertEquals(typeof orders[0].download_token, "string");
 });
 
 Deno.test("all lines are read, not only the first ten", async () => {
-  assertEquals(await deliver({ lines: Array.from({ length: 12 }, () => line(GUIDE, 100)) }), 200);
-  assertEquals(orders[0].items.length, 12);
+  assertEquals(await deliver({ lines: GUIDES.map((id) => line(id, 100)) }), 200);
+  assertEquals(orders[0].items.map((item: { product_id: string }) => item.product_id), GUIDES);
 });
 
 Deno.test("an unpaid session creates nothing", async () => {
@@ -229,6 +248,12 @@ Deno.test("a paid line we cannot map answers 500 and creates nothing", async () 
   assertReported("webhook_failed: product_missing");
 });
 
+Deno.test("the log names the prices of the lines without a product", async () => {
+  await deliver({ lines: [line(GUIDE, 100, 1, "price_ok"), line(null, 50, 1, "price_unknown")] });
+  const entry = errorLogs.find((log) => log.event === "checkout_line_without_product");
+  assertEquals(entry?.price_ids, ["price_unknown"]);
+});
+
 Deno.test("an unknown line of a session our checkout did not create is ignored", async () => {
   assertEquals(await deliver({ metadata: {}, lines: [line(null, 50)] }), 200);
   assertEquals(orders, []);
@@ -243,6 +268,13 @@ Deno.test("a database failure answers 500 and is reported", async () => {
   assertReported("webhook_failed: order_rpc_failed");
 });
 
+Deno.test("a failed products query answers 500, is logged and reported", async () => {
+  assertEquals(await deliver({ productsFail: true }), 500);
+  assertEquals(orders, []);
+  assertReported("webhook_failed: products_load_failed");
+  assertEquals(errorLogs.find((log) => log.event === "checkout_products_load_failed")?.message, "boom");
+});
+
 Deno.test("an unexpected exception answers 500 and is reported", async () => {
   // Pro ID, které není UUID, auth-js chybu nevrátí, ale vyhodí.
   assertEquals(await deliver({ metadata: { ...DEFAULTS.metadata, supabase_user_id: "x" } }), 500);
@@ -252,11 +284,11 @@ Deno.test("an unexpected exception answers 500 and is reported", async () => {
 
 Deno.test("the order keeps the buyer unless the user no longer exists", async () => {
   const metadata = { ...DEFAULTS.metadata, supabase_user_id: USER };
-  await deliver({ metadata });
+  assertEquals(await deliver({ metadata }), 200);
   assertEquals(orders[0].auth_user_id, USER);
-  await deliver({ metadata, user: "deleted" });
+  assertEquals(await deliver({ metadata, user: "deleted" }), 200);
   assertEquals(orders[0].auth_user_id, null);
-  await deliver({ metadata, user: "unavailable" });
+  assertEquals(await deliver({ metadata, user: "unavailable" }), 200);
   assertEquals(orders[0].auth_user_id, USER);
 });
 
@@ -279,11 +311,13 @@ Deno.test("itinerary e-mails go out only for a linked request", async () => {
 });
 
 Deno.test("in a mixed cart the request stays with the itinerary", async () => {
-  await deliver({
+  const status = await deliver({
     metadata: { ...DEFAULTS.metadata, custom_requests: JSON.stringify({ [ITINERARY]: REQUEST }) },
     lines: [line(ITINERARY, 999), line(GUIDE, 100)],
     rpc: { status: 200, body: { order_id: "order-1", was_created: true, linked_request_ids: [REQUEST] } },
   });
+  assertEquals(status, 200);
+  assertEquals(typeof orders[0].download_token, "string");
   assertEquals(orders[0].items.map((item: { custom_itinerary_request_id: string | null }) => item.custom_itinerary_request_id), [REQUEST, null]);
   assertEquals(mails.length, 3); // potvrzení průvodce, přijatý itinerář, oznámení pro admina
 });
@@ -300,7 +334,8 @@ Deno.test("a payment without an e-mail still creates the order and tells the adm
 });
 
 Deno.test("a repeated event sends no e-mails", async () => {
-  await deliver({ rpc: { status: 200, body: { order_id: "order-1", was_created: false, linked_request_ids: [] } } });
+  const rpc = { status: 200, body: { order_id: "order-1", was_created: false, linked_request_ids: [] } };
+  assertEquals(await deliver({ rpc }), 200);
   assertEquals(orders.length, 1);
   assertEquals(mails, []);
 });
@@ -308,4 +343,9 @@ Deno.test("a repeated event sends no e-mails", async () => {
 Deno.test("a refund that cannot be stored answers 500 and is reported", async () => {
   assertEquals(await deliver({ type: "charge.refunded" }), 500);
   assertReported("webhook_failed: refund_update_failed");
+});
+
+Deno.test("a refund without a matching order is accepted", async () => {
+  assertEquals(await deliver({ type: "charge.refunded", orderMissing: true }), 200);
+  assertEquals(reports, []);
 });
