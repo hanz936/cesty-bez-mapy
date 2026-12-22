@@ -18,6 +18,7 @@ import { serveEdge } from "../_shared/serveEdge.ts";
 import { assertAdmin } from "../_shared/assertAdmin.ts";
 import { jsonResponse } from "../_shared/http.ts";
 import { logInfo, logError } from "../_shared/log.ts";
+import { buildDownloadUrl } from "../_shared/emailLinks.ts";
 import type { Database } from "../_shared/database.types.ts";
 import { validateResendTypeForItems, type ResendableEmailType } from "./lib.ts";
 
@@ -83,7 +84,6 @@ serveEdge({ auth: "user", fnName: "resend-email" }, async (req, ctx) => {
 
     const idempotencyKey = `${TYPE_TO_KEY_PREFIX[type]}/${order_id}/retry-${retryN}`;
 
-    const siteUrl = Deno.env.get('SITE_URL') || 'https://cestybezmapy.cz';
     const client = makeResendClient();
     const customerName = order.customer_name ?? '';
 
@@ -111,7 +111,7 @@ serveEdge({ auth: "user", fnName: "resend-email" }, async (req, ctx) => {
           orderId: order_id,
           items: orderItems,
           totalAmount: Number(order.total_amount),
-          downloadUrl: token ? `${siteUrl}/stahnout?token=${token.token}` : undefined,
+          downloadUrl: token ? buildDownloadUrl(token.token) : undefined,
         },
       }, { supabase });
 

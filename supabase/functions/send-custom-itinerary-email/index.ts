@@ -13,6 +13,7 @@ import { serveEdge } from "../_shared/serveEdge.ts";
 import { assertAdmin } from "../_shared/assertAdmin.ts";
 import { jsonResponse } from "../_shared/http.ts";
 import { logInfo, logError } from "../_shared/log.ts";
+import { buildDownloadUrl } from "../_shared/emailLinks.ts";
 import type { Database } from "../_shared/database.types.ts";
 
 interface RequestBody {
@@ -118,8 +119,6 @@ serveEdge({ auth: "user", fnName: "send-custom-itinerary-email" }, async (req, c
       return jsonResponse({ error: "Failed to create download token" }, 500, {});
     }
 
-    const siteUrl = Deno.env.get('SITE_URL') || 'https://cestybezmapy.cz';
-
     try {
       const client = makeResendClient();
       const result = await sendEmail(client, {
@@ -129,7 +128,7 @@ serveEdge({ auth: "user", fnName: "send-custom-itinerary-email" }, async (req, c
         templateProps: {
           customerName: request.customer_name ?? '',
           requestId: request_id,
-          downloadUrl: `${siteUrl}/stahnout?token=${tokenValue}`,
+          downloadUrl: buildDownloadUrl(tokenValue),
         },
       }, { supabase });
 
