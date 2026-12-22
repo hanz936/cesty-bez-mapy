@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(38);
+SELECT plan(39);
 
 -- Objednávky, položky a souhlasy zapisuje jen server; zákazník smí jen založit vlastní novou
 -- žádost o itinerář. 42501 znamená chybějící právo i zamítnutí politikou, proto aserce
@@ -145,6 +145,10 @@ SELECT results_eq(
   'žádost zůstane jen u položky itineráře' );
 SELECT is( (SELECT status::text FROM public.custom_itinerary_requests WHERE id = 'd0000000-0000-4000-8000-00000000000a'),
            'paid', 'zaplacená je i žádost, kterou admin začal zpracovávat před platbou' );
+UPDATE public.custom_itinerary_requests SET status = 'cancelled' WHERE id = 'd0000000-0000-4000-8000-00000000000a';
+SELECT pg_temp.buy('pi_wa_closed', 'itinerar-na-miru', 'd0000000-0000-4000-8000-00000000000a');
+SELECT is( (SELECT status::text FROM public.custom_itinerary_requests WHERE id = 'd0000000-0000-4000-8000-00000000000a'),
+           'cancelled', 'uzavřenou žádost platba znovu neotevře' );
 SELECT is( public.create_order_with_items($$ {"stripe_payment_id": "pi_wa_nobody", "customer_email": "x@example.com", "total_amount": 999, "items": [
     {"product_id": "10000000-0000-4000-8000-000000000002", "quantity": 1, "price_at_purchase": 999, "vat_rate_at_purchase": 21, "custom_itinerary_request_id": "d0000000-0000-4000-8000-00000000000b"}
   ]} $$) - 'order_id',
