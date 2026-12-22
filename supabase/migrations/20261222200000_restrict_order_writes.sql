@@ -50,7 +50,7 @@ create policy "custom_itinerary_requests_admin_update" on "public"."custom_itine
   with check ((select "public"."is_admin"()));
 
 comment on policy "custom_itinerary_requests_admin_update" on "public"."custom_itinerary_requests" is
-  'Only admins change a request; the web never updates it.';
+  'Among web users only admins change a request; the server writes as service_role.';
 
 create or replace function public.create_order_with_items(p_payload jsonb) returns jsonb
     language plpgsql
