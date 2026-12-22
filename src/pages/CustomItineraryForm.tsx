@@ -211,7 +211,7 @@ const CustomItineraryForm = React.memo(() => {
 
       if (insertError) {
         console.error('Chyba při ukládání požadavku:', insertError);
-        showNotification('Chyba při odesílání formuláře. Zkuste to prosím znovu.', 'error');
+        showNotification('Chyba při odesílání formuláře. Zkus to prosím znovu.', 'error');
         setIsSubmitting(false);
         return;
       }
@@ -227,7 +227,7 @@ const CustomItineraryForm = React.memo(() => {
       showNotification(
         isAuthRetryableFetchError(error)
           ? 'Nepodařilo se spojit se serverem. Zkus to prosím znovu za minutu.'
-          : 'Chyba při odesílání formuláře. Zkuste to prosím znovu.',
+          : 'Chyba při odesílání formuláře. Zkus to prosím znovu.',
         'error',
       );
     } finally {

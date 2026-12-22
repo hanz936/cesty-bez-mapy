@@ -1,4 +1,4 @@
-import { AuthRetryableFetchError } from '@supabase/supabase-js';
+import { AuthApiError, AuthRetryableFetchError } from '@supabase/supabase-js';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { useEffect } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -38,7 +38,7 @@ it('stores the request for the customer it found, with the five columns the data
   ensureUserId.mockResolvedValue('stored-user');
   insert.mockReturnValue({ select: () => ({ single: () => Promise.resolve({ data: { id: 'request' }, error: null }) }) });
   submit();
-  await vi.waitFor(() => expect(insert).toHaveBeenCalled());
+  expect(await screen.findByText('Požadavek byl úspěšně uložen!')).toBeInTheDocument();
   const row = insert.mock.calls[0][0] as Record<string, unknown>;
   expect(Object.keys(row).sort()).toEqual(['auth_user_id', 'customer_email', 'customer_name', 'form_data', 'status']);
   expect(row).toMatchObject({ auth_user_id: 'stored-user', status: 'new' });
@@ -48,5 +48,12 @@ it('asks to try again later when the session cannot be verified', async () => {
   ensureUserId.mockRejectedValue(new AuthRetryableFetchError('Failed to fetch', 0));
   submit();
   expect(await screen.findByText('Nepodařilo se spojit se serverem. Zkus to prosím znovu za minutu.')).toBeInTheDocument();
+  expect(insert).not.toHaveBeenCalled();
+});
+
+it('shows the general text after any other failure of the session', async () => {
+  ensureUserId.mockRejectedValue(new AuthApiError('captcha failed', 400, 'captcha_failed'));
+  submit();
+  expect(await screen.findByText('Chyba při odesílání formuláře. Zkus to prosím znovu.')).toBeInTheDocument();
   expect(insert).not.toHaveBeenCalled();
 });
