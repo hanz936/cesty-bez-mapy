@@ -169,6 +169,11 @@ Deno.test("a request that cannot be verified is refused", async () => {
   await assertRefused(VERIFY_AGAIN, itinerary(), { user: OTHER });
   await assertRefused(VERIFY_AGAIN, itinerary(), { user: null });
   await assertRefused(VERIFY_AGAIN, [{ product_id: GUIDE, custom_itinerary_request_id: REQUEST }]);
+  // itinerář bez žádosti
+  for (const id of [undefined, null as unknown as string, ""]) {
+    await assertRefused(VERIFY_AGAIN, [{ product_id: ITINERARY, custom_itinerary_request_id: id }]);
+  }
+  await assertRefused(VERIFY_AGAIN, [{ product_id: GUIDE }, { product_id: ITINERARY }]);
 });
 
 Deno.test("a paid or closed request is refused", async () => {
