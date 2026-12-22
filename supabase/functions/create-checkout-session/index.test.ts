@@ -73,7 +73,7 @@ globalThis.fetch = fakeFetch;
 const { handleCreateCheckoutSession } = await import("./index.ts");
 const supabaseAdmin = createClient("http://supabase.test", "fake", { auth: { persistSession: false } });
 
-type Item = { product_id: string; quantity?: number; custom_itinerary_request_id?: string };
+type Item = { product_id: string; quantity?: number; custom_itinerary_request_id?: string | null };
 
 async function checkout(line_items: Item[], { user = USER, mode = user ? "user" : "publishable", body = {} }: { user?: string | null; mode?: string; body?: Record<string, unknown> } = {}) {
   sessions = [];
@@ -102,13 +102,15 @@ async function assertRefused(message: string, items: Item[], options?: Parameter
 }
 
 Deno.test("the session holds the prices of the cart and no product ids in the metadata", async () => {
-  const { status } = await checkout([{ product_id: GUIDE, quantity: 2 }]);
+  // Web posílá u průvodce žádost jako null.
+  const { status } = await checkout([{ product_id: GUIDE, quantity: 2, custom_itinerary_request_id: null }]);
   assertEquals(status, 200);
   assertEquals(sessions[0].get("line_items[0][price]"), "price_guide");
   assertEquals(sessions[0].get("line_items[0][quantity]"), "2");
   assertEquals(sessions[0].get("metadata[supabase_user_id]"), USER);
   assertEquals(sessions[0].get("metadata[is_company]"), "false");
   assertEquals(sessions[0].has("metadata[product_ids]"), false);
+  assertEquals(sessions[0].has("metadata[custom_requests]"), false);
 });
 
 Deno.test("a product without a Stripe price is our error, not the customer's", async () => {
@@ -170,7 +172,7 @@ Deno.test("a request that cannot be verified is refused", async () => {
   await assertRefused(VERIFY_AGAIN, itinerary(), { user: null });
   await assertRefused(VERIFY_AGAIN, [{ product_id: GUIDE, custom_itinerary_request_id: REQUEST }]);
   // itinerář bez žádosti
-  for (const id of [undefined, null as unknown as string, ""]) {
+  for (const id of [undefined, null, ""]) {
     await assertRefused(VERIFY_AGAIN, [{ product_id: ITINERARY, custom_itinerary_request_id: id }]);
   }
   await assertRefused(VERIFY_AGAIN, [{ product_id: GUIDE }, { product_id: ITINERARY }]);
