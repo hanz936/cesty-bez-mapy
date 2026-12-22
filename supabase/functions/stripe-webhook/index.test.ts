@@ -46,8 +46,10 @@ let state = DEFAULTS;
 let orders: any[] = [];
 let mails: string[] = [];
 let reports: string[] = [];
-// deno-lint-ignore no-explicit-any
-let errorLogs: any[] = [];
+let errorLogs: string[] = [];
+
+/** Zalogovaná chyba podle názvu události. */
+const errorLog = (event: string) => JSON.parse(errorLogs.find((entry) => entry.includes(`"event":"${event}"`)) ?? "{}");
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -148,7 +150,10 @@ async function deliver(overrides: Partial<typeof DEFAULTS> = {}): Promise<number
     headers: { "stripe-signature": signature },
   });
   const consoleError = console.error;
-  console.error = (entry: string) => errorLogs.push(JSON.parse(entry));
+  console.error = (...args: unknown[]) => {
+    errorLogs.push(String(args[0]));
+    consoleError(...args);
+  };
   try {
     const res = await handleStripeWebhook(request, ctx);
     await res.body?.cancel();
@@ -250,8 +255,7 @@ Deno.test("a paid line we cannot map answers 500 and creates nothing", async () 
 
 Deno.test("the log names the prices of the lines without a product", async () => {
   await deliver({ lines: [line(GUIDE, 100, 1, "price_ok"), line(null, 50, 1, "price_unknown")] });
-  const entry = errorLogs.find((log) => log.event === "checkout_line_without_product");
-  assertEquals(entry?.price_ids, ["price_unknown"]);
+  assertEquals(errorLog("checkout_line_without_product").price_ids, ["price_unknown"]);
 });
 
 Deno.test("an unknown line of a session our checkout did not create is ignored", async () => {
@@ -272,7 +276,7 @@ Deno.test("a failed products query answers 500, is logged and reported", async (
   assertEquals(await deliver({ productsFail: true }), 500);
   assertEquals(orders, []);
   assertReported("webhook_failed: products_load_failed");
-  assertEquals(errorLogs.find((log) => log.event === "checkout_products_load_failed")?.message, "boom");
+  assertEquals(errorLog("checkout_products_load_failed").message, "boom");
 });
 
 Deno.test("an unexpected exception answers 500 and is reported", async () => {
