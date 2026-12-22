@@ -13,6 +13,7 @@ import {
   buildAdminOrderUrl,
   reviewInvitationScheduledAt,
   reviewTokenExpiresAt,
+  readPaidLines,
 } from "./lib.ts";
 
 Deno.test("decideEmailTypes: all standard products → OrderConfirmation only", () => {
@@ -208,4 +209,14 @@ Deno.test("reviewTokenExpiresAt = now + 365 days ISO", () => {
   const now = new Date("2026-07-11T10:00:00.000Z");
   const result = reviewTokenExpiresAt(now);
   if (result !== "2027-07-11T10:00:00.000Z") throw new Error(`got ${result}`);
+});
+
+Deno.test("readPaidLines: no line or a line without a price → null", () => {
+  assertEquals(readPaidLines([]), null);
+  assertEquals(readPaidLines([{ quantity: 1, amount_total: 10000, price: null }]), null);
+});
+
+Deno.test("readPaidLines: a missing quantity counts as one piece", () => {
+  const line = { quantity: null, amount_total: 16000, price: { metadata: { supabase_product_id: "p1" } } };
+  assertEquals(readPaidLines([line]), [{ product_id: "p1", quantity: 1, price_at_purchase: 160 }]);
 });

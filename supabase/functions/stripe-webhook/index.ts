@@ -250,7 +250,10 @@ export async function handleStripeWebhook(req: Request, ctx: StripeWebhookCtx): 
       headers: { "Content-Type": "application/json" },
     });
   } catch (error) {
-    logError("webhook_processing_error", { error: String(error), event_id: eventId });
+    logError("webhook_processing_error", {
+      error: error instanceof Error ? error.stack : String(error),
+      event_id: eventId,
+    });
     if (eventId) await reportProblem("webhook_failed: unexpected", { fn: "stripe-webhook", stripe_event_id: eventId });
     return new Response(
       JSON.stringify({
@@ -433,20 +436,24 @@ async function handleCheckoutCompleted(
     }
   }
 
-  let paidLines: ReturnType<typeof readPaidLines>;
+  let lineItems: Stripe.LineItem[];
   try {
-    const { data } = await stripe.checkout.sessions.listLineItems(sessionId, { limit: 100 });
-    paidLines = readPaidLines(data);
+    ({ data: lineItems } = await stripe.checkout.sessions.listLineItems(sessionId, { limit: 100 }));
   } catch (error) {
     logError("checkout_line_items_load_failed", { session_id: sessionId, error: String(error) });
     return { success: false, error: "line_items_load_failed" };
   }
+  const paidLines = readPaidLines(lineItems);
   if (!paidLines) {
     // is_company zapisuje pokladna vždy; bez něj session vznikla jinde (např. Payment Link).
     if (metadata.is_company === undefined) {
       logInfo("checkout_foreign_session_ignored", { session_id: sessionId });
       return { success: true };
     }
+    logError("checkout_line_without_product", {
+      session_id: sessionId,
+      price_ids: lineItems.filter((line) => !line.price?.metadata.supabase_product_id).map((line) => line.price?.id),
+    });
     return { success: false, error: "line_without_product" };
   }
   const productIds = paidLines.map((line) => line.product_id);
@@ -465,6 +472,7 @@ async function handleCheckoutCompleted(
   logInfo("checkout_products_query_result", { products, error: productsError });
 
   if (productsError) {
+    logError("checkout_products_load_failed", { message: productsError.message });
     return { success: false, error: "products_load_failed" };
   }
 
@@ -586,7 +594,7 @@ async function handleCheckoutCompleted(
   // na očekávaný tvar.
   const rpc = rpcResult as { order_id: string; was_created: boolean; linked_request_ids?: string[] } | null;
   if (rpcError || !rpc?.order_id) {
-    logError("checkout_create_order_rpc_failed", { error: rpcError });
+    logError("checkout_create_order_rpc_failed", { error: rpcError, result: rpcResult });
     return { success: false, error: "order_rpc_failed" };
   }
   const { order_id: orderId, was_created: wasCreated } = rpc;
