@@ -137,9 +137,9 @@ Veřejné formuláře a anonymní auth jsou chráněné Cloudflare Turnstile (ma
 - Production setup: [`docs/MANUAL_SETUP_TURNSTILE.md`](docs/MANUAL_SETUP_TURNSTILE.md)
 
 Chráněné submission flows:
-- `Contact.jsx` + `Collaboration.jsx` → POST na `submit-contact-form` Edge Function → INSERT do `contact_messages`
+- `Contact.tsx` + `Collaboration.tsx` → POST na `submit-contact-form` Edge Function → INSERT do `contact_messages`
 - `Checkout.tsx` + `CustomItineraryForm.tsx` → `ensureUserId(captchaToken)`, který bez session volá `signInAnonymously({ options: { captchaToken } })`
-- `CustomItineraryForm.jsx` → widget jen na posledním wizard stepu (token freshness; 5min TTL)
+- `CustomItineraryForm.tsx` → widget jen na posledním wizard stepu (token freshness; 5min TTL)
 
 ## Deployment
 
