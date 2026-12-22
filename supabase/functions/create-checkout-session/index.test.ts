@@ -11,6 +11,7 @@ const UNPRICED = "55555555-5555-4555-8555-555555555555";
 const ITINERARY = "33333333-3333-4333-8333-333333333333";
 const USER = "a0000000-0000-4000-8000-000000000001";
 const OTHER = "b0000000-0000-4000-8000-000000000002";
+const UNKNOWN = "66666666-6666-4666-8666-666666666666";
 const REQUEST = "d0000000-0000-4000-8000-00000000000a";
 
 const PRODUCTS = [
@@ -26,6 +27,7 @@ const ALREADY_PAID = "Tahle žádost o itinerář už je zaplacená nebo uzavře
 
 let request = { id: REQUEST, auth_user_id: USER, status: "new", order_items: [] as { id: string }[] };
 let requestLoadFails = false;
+let rateLimited = false;
 let sessions: URLSearchParams[] = [];
 
 const json = (body: unknown, status = 200) =>
@@ -38,7 +40,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     sessions.push(new URLSearchParams(await req.text()));
     return json({ id: "cs_test_1", url: "https://checkout.stripe.test/1" });
   }
-  if (url.pathname.endsWith("/rpc/check_rate_limit")) return json(true);
+  if (url.pathname.endsWith("/rpc/check_rate_limit")) return json(!rateLimited);
   if (url.pathname.endsWith("/products")) {
     const matches = (column: "is_active" | "is_deleted", value: boolean) =>
       [null, `eq.${value}`].includes(url.searchParams.get(column));
@@ -65,7 +67,7 @@ const supabaseAdmin = createClient("http://supabase.test", "fake", { auth: { per
 
 type Item = { product_id: string; quantity?: number; custom_itinerary_request_id?: string };
 
-async function checkout(line_items: Item[], { user = USER as string | null, body = {} } = {}) {
+async function checkout(line_items: Item[], { user = USER as string | null, mode = user ? "user" : "publishable", body = {} } = {}) {
   sessions = [];
   const res = await handleCreateCheckoutSession(
     new Request("http://localhost/create-checkout-session", {
@@ -77,7 +79,7 @@ async function checkout(line_items: Item[], { user = USER as string | null, body
         ...body,
       }),
     }),
-    { supabaseAdmin, authMode: user ? "user" : "publishable", userClaims: user ? { id: user } : null },
+    { supabaseAdmin, authMode: mode, userClaims: user ? { id: user } : null },
   );
   return { status: res.status, body: await res.json() };
 }
@@ -115,9 +117,9 @@ Deno.test("a return address outside the shop is refused", async () => {
 Deno.test("a cart with an unavailable product is refused and says which one", async () => {
   const body = await assertRefused(
     "Některé položky košíku už nejsou v prodeji. Odeber je prosím a zkus to znovu.",
-    [{ product_id: GUIDE }, { product_id: RETIRED }, { product_id: DELETED }],
+    [{ product_id: GUIDE }, { product_id: RETIRED }, { product_id: DELETED }, { product_id: UNKNOWN }],
   );
-  assertEquals(body.unavailable_product_ids, [RETIRED, DELETED]);
+  assertEquals(body.unavailable_product_ids, [RETIRED, DELETED, UNKNOWN]);
 });
 
 Deno.test("the same product twice is refused", async () => {
@@ -133,7 +135,11 @@ Deno.test("incomplete billing fields are refused in Czech", async () => {
 Deno.test("the caller's own open request passes", async () => {
   for (const status of ["new", "in_progress"]) {
     request = { ...request, status };
-    assertEquals((await checkout(itinerary())).status, 200);
+    assertEquals((await checkout([{ product_id: GUIDE, quantity: 2 }, ...itinerary()])).status, 200);
+    const quantities = Object.fromEntries(
+      [0, 1].map((i) => [sessions[0].get(`line_items[${i}][price]`), sessions[0].get(`line_items[${i}][quantity]`)]),
+    );
+    assertEquals(quantities, { price_guide: "2", price_itinerary: "1" });
     assertEquals(JSON.parse(sessions[0].get("metadata[custom_requests]")!), { [ITINERARY]: REQUEST });
   }
   request = { ...request, status: "new" };
@@ -142,6 +148,7 @@ Deno.test("the caller's own open request passes", async () => {
 Deno.test("a request that cannot be verified is refused", async () => {
   await assertRefused(VERIFY_AGAIN, itinerary("d0000000-0000-4000-8000-0000000000ff")); // neexistuje
   await assertRefused(VERIFY_AGAIN, itinerary("neni-uuid"));
+  await assertRefused(VERIFY_AGAIN, itinerary([REQUEST] as unknown as string)); // pole místo textu
   await assertRefused(VERIFY_AGAIN, itinerary(REQUEST.toUpperCase())); // databáze ID vrací malými písmeny
   await assertRefused(VERIFY_AGAIN, itinerary(), { user: OTHER });
   await assertRefused(VERIFY_AGAIN, itinerary(), { user: null });
@@ -164,4 +171,37 @@ Deno.test("a request that cannot be loaded answers 500 without a payment", async
   const { status } = await checkout(itinerary());
   requestLoadFails = false;
   assertEquals([status, sessions.length], [500, 0]);
+});
+
+Deno.test("a quantity outside 1 to 10 is refused", async () => {
+  for (const quantity of [0, 11, 1.5]) {
+    await assertRefused("Neplatné množství položky (povoleno 1–10)", [{ product_id: GUIDE, quantity }]);
+  }
+});
+
+Deno.test("too many requests answer 429 without a payment", async () => {
+  rateLimited = true;
+  const { status, body } = await checkout([{ product_id: GUIDE }]);
+  rateLimited = false;
+  assertEquals([status, body.error, sessions.length], [429, "Příliš mnoho požadavků, zkus to prosím za chvíli.", 0]);
+});
+
+Deno.test("the billing fields of a company reach the metadata", async () => {
+  const billing = {
+    company_ico: "12345678",
+    company_dic: "CZ12345678",
+    company_name: "Firma s.r.o.",
+    billing_street: "Ulice 1",
+    billing_city: "Praha",
+    billing_zip: "11000",
+  };
+  await checkout([{ product_id: GUIDE }], { body: { billing: { is_company: true, ...billing } } });
+  for (const [name, value] of Object.entries({ is_company: "true", ...billing })) {
+    assertEquals(sessions[0].get(`metadata[${name}]`), value);
+  }
+});
+
+Deno.test("the user id is taken only in the auth mode user", async () => {
+  assertEquals((await checkout([{ product_id: GUIDE }], { mode: "publishable" })).status, 200);
+  assertEquals(sessions[0].has("metadata[supabase_user_id]"), false);
 });
