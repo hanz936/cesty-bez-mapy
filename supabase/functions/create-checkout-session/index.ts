@@ -61,7 +61,43 @@ interface CreateCheckoutRequest {
   privacy_policy_version?: string;
 }
 
-serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, async (req, ctx) => {
+// Jen malá písmena, jak ID vrací databáze: webhook podle něj pozná propojenou žádost.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// Žádost smí zaplatit jen její vlastník, jen jednou a jen u itineráře na míru.
+async function checkItineraryRequest(
+  supabase: SupabaseClient<Database>,
+  requestId: string,
+  slug: string | null | undefined,
+  userId: string | null,
+): Promise<{ message: string; status: number } | null> {
+  const invalid = { message: "Žádost o itinerář se nepodařilo ověřit. Vyplň prosím dotazník znovu.", status: 400 };
+  if (!userId || slug !== "itinerar-na-miru" || !UUID_RE.test(requestId)) return invalid;
+  const { data: request, error } = await supabase
+    .from("custom_itinerary_requests")
+    .select("status, order_items(id)")
+    .eq("id", requestId)
+    .eq("auth_user_id", userId)
+    .maybeSingle();
+  if (error) {
+    logError("checkout_request_load_failed", { message: error.message });
+    return { message: "Nepodařilo se ověřit žádost o itinerář. Zkus to prosím znovu.", status: 500 };
+  }
+  if (!request) return invalid;
+  if (request.order_items.length > 0 || !["new", "in_progress"].includes(request.status)) {
+    return { message: "Tahle žádost o itinerář už je zaplacená nebo uzavřená.", status: 400 };
+  }
+  return null;
+}
+
+/** Kontext od serveEdge zúžený na to, co handler používá (serveEdge typuje ctx jako any). */
+export interface CreateCheckoutSessionCtx {
+  supabaseAdmin: SupabaseClient<Database>;
+  authMode: string;
+  userClaims: { id: string } | null;
+}
+
+export async function handleCreateCheckoutSession(req: Request, ctx: CreateCheckoutSessionCtx): Promise<Response> {
   try {
     // Parse request body
     const body: CreateCheckoutRequest = await req.json();
@@ -115,7 +151,7 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
         !b.billing_city ||
         !b.billing_zip
       ) {
-        return jsonResponse({ error: "Incomplete billing fields" }, 400, {});
+        return jsonResponse({ error: "Vyplň prosím všechny fakturační údaje." }, 400, {});
       }
     }
 
@@ -128,10 +164,13 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
 
     // Načtení stripe_price_id pro všechny produkty z databáze
     const productIds = line_items.map((item) => item.product_id);
+    if (new Set(productIds).size !== productIds.length) {
+      return jsonResponse({ error: "Každý produkt může být v košíku jen jednou." }, 400, {});
+    }
 
     const { data: products, error: productsError } = await supabase
       .from("products")
-      .select("id, title, stripe_price_id, price")
+      .select("id, title, slug, stripe_price_id")
       .in("id", productIds)
       .eq("is_active", true)
       .eq("is_deleted", false);
@@ -141,11 +180,17 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
       return jsonResponse({ error: "Nepodařilo se načíst produkty z databáze" }, 500, {});
     }
 
-    if (!products || products.length === 0) {
-      return jsonResponse({ error: "Žádné platné produkty nebyly nalezeny" }, 400, {});
+    // Nedostupnou položku pokladna odmítne, aby zákazník neplatil jen za zbytek košíku.
+    const unavailable = productIds.filter((id) => !products.some((product) => product.id === id));
+    if (unavailable.length > 0) {
+      return jsonResponse({
+        error: "Některé položky košíku už nejsou v prodeji. Odeber je prosím a zkus to znovu.",
+        unavailable_product_ids: unavailable,
+      }, 400, {});
     }
 
     // Kontrola, že všechny produkty mají stripe_price_id
+    // (chyba obchodu, ne zákazníka: 500 skončí v Sentry a web ukáže obecný text)
     const missingStripeProducts = products.filter((p) => !p.stripe_price_id);
     if (missingStripeProducts.length > 0) {
       logError("checkout_products_missing_stripe_price", {
@@ -153,7 +198,7 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
       });
       return jsonResponse({
         error: `Některé produkty nemají nastavenou cenu ve Stripe: ${missingStripeProducts.map((p) => p.title).join(", ")}`,
-      }, 400, {});
+      }, 500, {});
     }
 
     // Validace množství položek - musí být celé číslo 1-10 (pokud je zadáno)
@@ -184,9 +229,7 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
     });
 
     // Příprava metadata pro session
-    const metadata: Record<string, string> = {
-      product_ids: productIds.join(","),
-    };
+    const metadata: Record<string, string> = {};
 
     // Přidání user_id pokud existuje (anonymous nebo registered)
     if (userId) {
@@ -214,9 +257,12 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
     // order_items s původním záznamem v custom_itinerary_requests.
     const customRequestsMapping: Record<string, string> = {};
     for (const item of line_items) {
-      if (item.custom_itinerary_request_id) {
-        customRequestsMapping[item.product_id] = item.custom_itinerary_request_id;
-      }
+      const requestId = item.custom_itinerary_request_id;
+      if (!requestId) continue;
+      const product = products.find((p) => p.id === item.product_id);
+      const refusal = await checkItineraryRequest(supabase, requestId, product?.slug, userId);
+      if (refusal) return jsonResponse({ error: refusal.message }, refusal.status, {});
+      customRequestsMapping[item.product_id] = requestId;
     }
 
     if (Object.keys(customRequestsMapping).length > 0) {
@@ -273,4 +319,6 @@ serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, 
 
     return jsonResponse({ error: "Nepodařilo se vytvořit platební session" }, 500, {});
   }
-});
+}
+
+serveEdge({ auth: ["user", "publishable"], fnName: "create-checkout-session" }, handleCreateCheckoutSession);
