@@ -31,7 +31,7 @@ const DEFAULTS = {
   type: "checkout.session.completed",
   event: {} as Record<string, unknown>, // co říká událost
   session: {} as Record<string, unknown>, // co o session řekne Stripe teď
-  // product_ids nesly session starší pokladny; webhook je nečte.
+  // Klíč product_ids webhook nečte.
   metadata: { is_company: "false", product_ids: GUIDE } as Record<string, string>,
   lines: [line(GUIDE, 100)],
   refunded: false,
@@ -296,19 +296,29 @@ Deno.test("the order keeps the buyer unless the user no longer exists", async ()
   assertEquals(orders[0].auth_user_id, USER);
 });
 
-Deno.test("itinerary e-mails go out only for a linked request", async () => {
+Deno.test("a paid itinerary is announced as one, linked request or not", async () => {
   const metadata = { ...DEFAULTS.metadata, custom_requests: JSON.stringify({ [ITINERARY]: REQUEST }) };
   const lines = [line(ITINERARY, 999)];
   const rpc = (linked: string[]) => ({ status: 200, body: { order_id: "order-1", was_created: true, linked_request_ids: linked } });
+  const assertItineraryMails = () => {
+    assertEquals(mails.length, 2);
+    assertEquals(mails[0].startsWith("Děkujeme za platbu"), true);
+    assertEquals(mails[1].includes("ITINERÁŘ NA MÍRU"), true);
+  };
 
   assertEquals(await deliver({ metadata, lines, rpc: rpc([REQUEST]) }), 200);
   assertEquals(orders[0].items[0].custom_itinerary_request_id, REQUEST);
-  assertEquals(mails.length, 2);
-  assertEquals(mails[0].startsWith("Děkujeme za platbu"), true);
-  assertEquals(mails[1].includes("ITINERÁŘ NA MÍRU"), true);
+  assertItineraryMails();
   assertEquals(reports, []);
 
   assertEquals(await deliver({ metadata, lines, rpc: rpc([]) }), 200);
+  assertItineraryMails();
+  assertReported("checkout_request_not_linked");
+});
+
+Deno.test("a request attached to a guide does not make it an itinerary", async () => {
+  const metadata = { ...DEFAULTS.metadata, custom_requests: JSON.stringify({ [GUIDE]: REQUEST }) };
+  assertEquals(await deliver({ metadata }), 200);
   assertEquals(mails.length, 2);
   assertEquals(mails.some((subject) => subject.startsWith("Děkujeme za platbu") || subject.includes("ITINERÁŘ NA MÍRU")), false);
   assertReported("checkout_request_not_linked");
