@@ -9,7 +9,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type { Database } from "../_shared/database.types.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logError } from "../_shared/log.ts";
 import { enforceRateLimit, clientIp } from "../_shared/rateLimit.ts";
 import { validateReviewToken } from "../_shared/reviewToken.ts";
@@ -26,12 +26,7 @@ serveEdge({ auth: "publishable", fnName: "get-review-request" }, async (req, ctx
     return jsonResponse({ error: "method_not_allowed" }, 405, {});
   }
 
-  let body: { token?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse({ error: "invalid_json" }, 400, {});
-  }
+  const body = await readJsonObject<{ token: unknown }>(req);
 
   const supabase: SupabaseClient<Database> = ctx.supabaseAdmin;
 

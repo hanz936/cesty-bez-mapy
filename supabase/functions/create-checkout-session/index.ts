@@ -12,7 +12,7 @@ import Stripe from "https://esm.sh/stripe@22.2.0?target=denonext";
 import { type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { serveEdge } from "../_shared/serveEdge.ts";
 import { clientIp, enforceRateLimit } from "../_shared/rateLimit.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logInfo, logError } from "../_shared/log.ts";
 import type { Database } from "../_shared/database.types.ts";
 
@@ -28,8 +28,8 @@ const allowedUrlPrefixes = [
   "http://localhost:5174",
 ];
 
-function isAllowedUrl(url: string): boolean {
-  return allowedUrlPrefixes.some(
+function isAllowedUrl(url: unknown): url is string {
+  return typeof url === "string" && allowedUrlPrefixes.some(
     (prefix) => url.startsWith(prefix + "/") || url === prefix
   );
 }
@@ -101,7 +101,7 @@ export interface CreateCheckoutSessionCtx {
 export async function handleCreateCheckoutSession(req: Request, ctx: CreateCheckoutSessionCtx): Promise<Response> {
   try {
     // Parse request body
-    const body: CreateCheckoutRequest = await req.json();
+    const body = await readJsonObject<CreateCheckoutRequest>(req);
     const {
       line_items,
       customer_email,
@@ -130,7 +130,8 @@ export async function handleCreateCheckoutSession(req: Request, ctx: CreateCheck
       ctx.authMode === "user" ? ctx.userClaims?.id ?? null : null;
 
     // Validace
-    if (!line_items || !Array.isArray(line_items) || line_items.length === 0) {
+    const isItem = (item: LineItem | null) => typeof item?.product_id === "string" && UUID_RE.test(item.product_id);
+    if (!Array.isArray(line_items) || line_items.length === 0 || !line_items.every(isItem)) {
       return jsonResponse({ error: "Chybí položky k objednání (line_items)" }, 400, {});
     }
 

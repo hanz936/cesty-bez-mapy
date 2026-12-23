@@ -12,7 +12,7 @@
 import { type QueryData, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type { Database } from "../_shared/database.types.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logInfo, logError } from "../_shared/log.ts";
 
 interface GetDownloadRequest {
@@ -36,10 +36,9 @@ const SIGNED_URL_TTL_SECONDS = 3600;
 
 serveEdge({ auth: "publishable", fnName: "get-download-url" }, async (req, ctx) => {
   try {
-    const body: GetDownloadRequest = await req.json();
-    const { token } = body;
+    const { token } = await readJsonObject<GetDownloadRequest>(req);
 
-    if (!token) {
+    if (!token || typeof token !== "string") {
       return jsonResponse({ error: "Chybí download token" }, 400, {});
     }
 

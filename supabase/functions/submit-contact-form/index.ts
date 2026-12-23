@@ -8,7 +8,7 @@
 
 import { verifyTurnstile } from "../_shared/verifyTurnstile.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logWarn, logError } from "../_shared/log.ts";
 
 interface SubmitContactFormBody {
@@ -31,14 +31,7 @@ serveEdge({ auth: "publishable", fnName: "submit-contact-form" }, async (req, ct
     return jsonResponse({ error: "method_not_allowed" }, 405, {});
   }
 
-  let body: SubmitContactFormBody;
-  try {
-    body = await req.json();
-  } catch {
-    return jsonResponse({ error: "invalid_json" }, 400, {});
-  }
-
-  const { form_type, name, email, subject, message, captchaToken } = body;
+  const { form_type, name, email, subject, message, captchaToken } = await readJsonObject<SubmitContactFormBody>(req);
 
   if (form_type !== "contact" && form_type !== "collaboration") {
     return jsonResponse({ error: "invalid_form_type" }, 400, {});
@@ -46,10 +39,10 @@ serveEdge({ auth: "publishable", fnName: "submit-contact-form" }, async (req, ct
   if (!captchaToken || typeof captchaToken !== "string") {
     return jsonResponse({ error: "missing_captcha" }, 400, {});
   }
-  if (!name?.trim() || name.length > MAX_NAME) {
+  if (typeof name !== "string" || !name.trim() || name.length > MAX_NAME) {
     return jsonResponse({ error: "invalid_name" }, 400, {});
   }
-  if (!email?.trim() || email.length > MAX_EMAIL || !EMAIL_RE.test(email)) {
+  if (typeof email !== "string" || !email.trim() || email.length > MAX_EMAIL || !EMAIL_RE.test(email)) {
     return jsonResponse({ error: "invalid_email" }, 400, {});
   }
   if (subject !== undefined && subject !== null) {
@@ -58,7 +51,8 @@ serveEdge({ auth: "publishable", fnName: "submit-contact-form" }, async (req, ct
     }
   }
   if (
-    !message?.trim() ||
+    typeof message !== "string" ||
+    !message.trim() ||
     message.trim().length < 10 ||
     message.length > MAX_MESSAGE
   ) {
