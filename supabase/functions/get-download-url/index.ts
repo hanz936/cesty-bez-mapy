@@ -37,6 +37,8 @@ interface GetDownloadResponse {
 
 const FN_NAME = "get-download-url";
 const SIGNED_URL_TTL_SECONDS = 3600;
+/** All our tokens fit; the database would refuse some other texts with an error, which is no outage. */
+const TOKEN_RE = /^[A-Za-z0-9]{1,128}$/;
 
 /** The part of the serveEdge context the handler uses (serveEdge types ctx as any). */
 export interface GetDownloadUrlCtx {
@@ -49,6 +51,10 @@ export async function handleGetDownloadUrl(req: Request, ctx: GetDownloadUrlCtx)
 
     if (!token || typeof token !== "string") {
       return jsonResponse({ error: "Chybí download token" }, 400, {});
+    }
+
+    if (!TOKEN_RE.test(token)) {
+      return jsonResponse({ error: "Neplatný download token" }, 404, {});
     }
 
     logInfo("verifying_download_token", { tokenPrefix: token.substring(0, 8) });
@@ -71,7 +77,7 @@ export async function handleGetDownloadUrl(req: Request, ctx: GetDownloadUrlCtx)
       return jsonResponse({ error: "Platnost odkazu ke stažení vypršela" }, 410, {});
     }
 
-    // DB CHECK constraint download_tokens_one_target guarantees the ID that belongs to the
+    // DB CHECK constraint download_tokens_one_target_check guarantees the ID that belongs to the
     // asset_type, so the last branch is unreachable in practice.
     let response: GetDownloadResponse;
     if (tokenRow.asset_type === 'product_pdf' && tokenRow.order_id) {
@@ -106,7 +112,7 @@ export async function handleGetDownloadUrl(req: Request, ctx: GetDownloadUrlCtx)
   }
 }
 
-serveEdge({ auth: "publishable", fnName: "get-download-url" }, handleGetDownloadUrl);
+serveEdge({ auth: "publishable", fnName: FN_NAME }, handleGetDownloadUrl);
 
 const productDownloadsQuery = (supabase: SupabaseClient<Database>, orderId: string) =>
   supabase
@@ -142,7 +148,7 @@ async function buildProductDownloads(
       .createSignedUrl(product.pdf_url, SIGNED_URL_TTL_SECONDS);
 
     if (signError || !signed) {
-      logError("failed_to_sign_url", { productTitle: product.title, message: signError?.message });
+      logError("failed_to_sign_url", { productId: product.id, message: signError?.message });
       unsigned.push(product.id);
       continue;
     }
@@ -154,7 +160,7 @@ async function buildProductDownloads(
     });
   }
 
-  // Together, so that an unreachable Sentry holds the customer for one timeout only.
+  // Together, so that an unreachable Sentry does not cost the customer a timeout for each PDF.
   await Promise.all(unsigned.map((id) => reportProblem("pdf_not_signed", { fn: FN_NAME, product_id: id })));
   if (unsigned.length > 0 && downloads.length === 0) throw new Error("no PDF of the order could be signed");
   return { success: true, asset_type: 'product_pdf', downloads, incomplete: unsigned.length > 0, expires_in: SIGNED_URL_TTL_SECONDS };
@@ -180,6 +186,7 @@ async function buildCustomItineraryDownload(
     .createSignedUrl(request.final_pdf_url, SIGNED_URL_TTL_SECONDS);
 
   if (signError || !signed) {
+    logError("failed_to_sign_url", { requestId, message: signError?.message });
     await reportProblem("pdf_not_signed", { fn: FN_NAME, request_id: requestId });
     throw signError ?? new Error("no signed URL");
   }
