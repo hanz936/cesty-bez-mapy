@@ -134,3 +134,28 @@ it.each([
   await pay();
   expect(await screen.findByText('Věta pro zákazníka.')).toBeInTheDocument();
 });
+
+/** Zaplatí a nechá tlačítko ve stavu, v jakém ho prohlížeč uloží do back/forward cache. */
+async function payAndLeave() {
+  invoke.mockResolvedValue({ data: { url: '#platba' }, error: null });
+  await pay();
+  await waitFor(() => expect(window.location.hash).toBe('#platba'));
+  expect(screen.getByRole('button', { name: /přesměrovávám na platbu/i })).toBeDisabled();
+}
+
+const showPage = (persisted: boolean) => fireEvent(window, new PageTransitionEvent('pageshow', { persisted }));
+
+it('enables the pay button again when the browser restores the page', async () => {
+  await payAndLeave();
+  showPage(false);
+  expect(screen.getByRole('button', { name: /přesměrovávám na platbu/i })).toBeDisabled();
+  showPage(true);
+  expect(screen.getByRole('button', { name: /zaplatit/i })).toBeEnabled();
+});
+
+it('reads the cart again when the browser restores the page', async () => {
+  await payAndLeave();
+  localStorage.setItem('cbm_cart', '[]');
+  showPage(true);
+  expect(screen.queryByRole('button', { name: /zaplatit|přesměrovávám na platbu/i })).not.toBeInTheDocument();
+});

@@ -112,6 +112,15 @@ const Checkout = React.memo(() => {
     window.scrollTo(0, 0);
   }, []);
 
+  // Stránka obnovená tlačítkem Zpět má stav z okamžiku odchodu na platbu.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setIsProcessing(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
   // Redirect na průvodce pokud je košík prázdný
   useEffect(() => {
     if (cartItems.length === 0) {
