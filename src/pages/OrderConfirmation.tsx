@@ -8,13 +8,15 @@
 // ================================================
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { FunctionsHttpError } from '@supabase/supabase-js';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
 import PageTitle from '../components/common/PageTitle';
 import { Button } from '../components/ui';
 import { ROUTES } from '../constants';
 import { useCart } from '../contexts';
-import { supabase } from '../lib/supabase';
+import { FUNCTION_TIMEOUT_MS, getFunctionErrorMessage, SOME_PDF_MISSING } from '../lib/functionErrors';
+import { supabaseWithoutSession } from '../lib/supabase';
 import { trackEvent, ANALYTICS_EVENTS } from '../lib/analytics';
 
 // Tvar odpovědi edge funkce `get-order-by-session` (supabase/functions/get-order-by-session/index.ts) —
@@ -65,14 +67,7 @@ interface DownloadUrlItem {
 
 interface GetDownloadUrlResponse {
   downloads?: DownloadUrlItem[];
-}
-
-// supabase-js `FunctionsHttpError`/`FunctionsFetchError`/`FunctionsRelayError` mají `context`/`message`
-// typované `any` v knihovní `.d.ts` bez ohledu na generiku — assertion na skutečně čtená pole
-// (vzor ares.ts/blog.ts/Stahnout.tsx), žádná runtime kontrola nepřidána.
-interface EdgeFunctionError {
-  message?: string;
-  context?: Response;
+  incomplete?: boolean;
 }
 
 interface OrderItemProps {
@@ -124,62 +119,35 @@ const OrderItem = React.memo(({ item, onDownload, isDownloading }: OrderItemProp
 
 OrderItem.displayName = 'OrderItem';
 
-// Vrátí české chybové hlášení z Edge Function odpovědi. supabase-js u
-// FunctionsHttpError nedává JSON tělo (s naším `error` polem) do `.message`,
-// ale do `.context` (Response) — proto je potřeba ho přečíst zvlášť
-// (audit F5: zobrazení 410 "Platnost odkazu ke stažení vypršela").
-async function getFunctionErrorMessage(fnError: EdgeFunctionError | null | undefined, fallback: string): Promise<string> {
-  try {
-    if (fnError?.context?.json) {
-      const body = (await fnError.context.clone().json()) as { error?: string };
-      if (body?.error) return body.error;
-    }
-  } catch {
-    // tělo není JSON nebo už bylo přečtené — použijeme fallback
-  }
-  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-  return fnError?.message || fallback;
-}
-
-// Loading komponenta
 const LoadingState = () => (
-  <Layout>
-    <PageTitle title="Potvrzení objednávky" noindex />
-    <div className="min-h-screen bg-white flex items-center justify-center">
-      <div className="text-center px-4">
-        <div className="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-green-700 mb-4"></div>
-        <h2 className="text-xl font-bold text-black mb-2">Ověřujeme platbu...</h2>
-        <p className="text-gray-600">Trvá to jen chvilku.</p>
-      </div>
-    </div>
-  </Layout>
+  <div className="text-center px-4">
+    <div className="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-green-700 mb-4"></div>
+    <h2 className="text-xl font-bold text-black mb-2">Ověřujeme platbu...</h2>
+    <p className="text-gray-600">Trvá to jen chvilku.</p>
+  </div>
 );
 
-interface ErrorStateProps {
-  message: string | null;
-  onRetry: () => void;
+const ErrorState = ({ message }: { message: string | null }) => (
+  <div className="text-center px-4 max-w-md">
+    <div className="w-16 h-16 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
+      <svg className="w-8 h-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+      </svg>
+    </div>
+    <h2 className="text-xl font-bold text-black mb-2">Něco se pokazilo</h2>
+    <p className="text-gray-600 mb-6">{message}</p>
+  </div>
+);
+
+const NOT_VERIFIED = 'Stav platby se teď nepodařilo ověřit. Neplať prosím znovu a zkus to za minutu.';
+/** Tolik výpadků serveru nebo spojení po sobě teprve ukáže chybu. */
+const MAX_FAILURES = 3;
+
+/** Jedno kolo dotazování; „Zkusit znovu“ i jiná platba začínají s novým. */
+interface PollingRun {
+  cancelled: boolean;
+  failures: number;
 }
-
-// Error komponenta
-const ErrorState = ({ message, onRetry }: ErrorStateProps) => (
-  <Layout>
-    <PageTitle title="Potvrzení objednávky" noindex />
-    <div className="min-h-screen bg-white flex items-center justify-center">
-      <div className="text-center px-4 max-w-md">
-        <div className="w-16 h-16 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
-          <svg className="w-8 h-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-          </svg>
-        </div>
-        <h2 className="text-xl font-bold text-black mb-2">Něco se pokazilo</h2>
-        <p className="text-gray-600 mb-6">{message}</p>
-        <Button onClick={onRetry} variant="green" size="md">
-          Zkusit znovu
-        </Button>
-      </div>
-    </div>
-  </Layout>
-);
 
 const OrderConfirmation = React.memo(() => {
   const navigate = useNavigate();
@@ -192,30 +160,35 @@ const OrderConfirmation = React.memo(() => {
   const [error, setError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   const pollingRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cartClearedRef = useRef(false);
   const purchaseTrackedRef = useRef(false);
+  const downloadErrorRef = useRef<HTMLDivElement>(null);
 
   const sessionId = searchParams.get('session_id');
 
   // Načtení objednávky z Edge Function
-  const fetchOrder = useCallback(async () => {
-    if (!sessionId) {
-      setError('Chybí identifikátor platby');
-      setLoading(false);
-      return true;
-    }
-
+  const fetchOrder = useCallback(async (run: PollingRun) => {
     try {
-      const { data, error: fnError } = (await supabase.functions.invoke('get-order-by-session', {
+      const { data, error: fnError } = (await supabaseWithoutSession.functions.invoke('get-order-by-session', {
         body: { session_id: sessionId },
-      })) as { data: GetOrderBySessionResponse; error: { message?: string } | null };
+        timeout: FUNCTION_TIMEOUT_MS,
+      })) as { data: GetOrderBySessionResponse; error: unknown };
+      if (run.cancelled) return true;
 
       if (fnError) {
-        // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-        throw new Error(fnError.message || 'Nepodařilo se načíst objednávku');
+        // Bez odpovědi (výpadek spojení) platí totéž co pro 5xx: zkusit znovu.
+        const status = fnError instanceof FunctionsHttpError ? (fnError.context as Response).status : 500;
+        if (status >= 500 && ++run.failures < MAX_FAILURES) return false;
+        const text = await getFunctionErrorMessage(fnError, NOT_VERIFIED);
+        if (run.cancelled) return true;
+        setError(text);
+        setLoading(false);
+        return true;
       }
+      run.failures = 0;
 
       if (data.status === 'pending') {
         setError('Platba ještě nebyla dokončena. Zkuste obnovit stránku.');
@@ -271,8 +244,7 @@ const OrderConfirmation = React.memo(() => {
       throw new Error('Neočekávaná odpověď od serveru');
     } catch (err) {
       console.error('Error fetching order:', err);
-      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-      setError((err as { message?: string }).message || 'Nepodařilo se načíst objednávku');
+      setError(NOT_VERIFIED);
       setLoading(false);
       return true;
     }
@@ -286,16 +258,18 @@ const OrderConfirmation = React.memo(() => {
       return;
     }
 
+    const run: PollingRun = { cancelled: false, failures: 0 };
     let attempts = 0;
     const maxAttempts = 30;
 
     const poll = async () => {
-      const done = await fetchOrder();
+      const done = await fetchOrder(run);
+      if (done) return;
       attempts++;
 
-      if (!done && attempts < maxAttempts) {
+      if (attempts < maxAttempts) {
         pollingRef.current = setTimeout(poll, 1000);
-      } else if (attempts >= maxAttempts && !order) {
+      } else {
         setError('Zpracování objednávky trvá déle než obvykle. Kontaktujte nás prosím.');
         setLoading(false);
       }
@@ -305,17 +279,23 @@ const OrderConfirmation = React.memo(() => {
     poll();
 
     return () => {
+      run.cancelled = true;
       if (pollingRef.current) {
         clearTimeout(pollingRef.current);
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, attempt]);
 
   // Automatické scroll na vrchol
   useEffect(() => {
     window.scrollTo(0, 0);
   }, []);
+
+  // Tlačítka ke stažení jsou i hluboko pod hláškou, která by jinak zůstala mimo obrazovku
+  useEffect(() => {
+    if (downloadError) downloadErrorRef.current?.scrollIntoView({ block: 'center' });
+  }, [downloadError]);
 
   // Stažení PDF
   const handleDownload = useCallback(async (productId: string | undefined) => {
@@ -328,19 +308,20 @@ const OrderConfirmation = React.memo(() => {
     setDownloadError(null);
 
     try {
-      const { data, error: fnError } = (await supabase.functions.invoke('get-download-url', {
+      const { data, error: fnError } = (await supabaseWithoutSession.functions.invoke('get-download-url', {
         body: { token: downloadToken },
-      })) as { data: GetDownloadUrlResponse; error: EdgeFunctionError | null };
+        timeout: FUNCTION_TIMEOUT_MS,
+      })) as { data: GetDownloadUrlResponse; error: unknown };
 
       if (fnError) {
         throw new Error(await getFunctionErrorMessage(fnError, 'Nepodařilo se získat odkaz ke stažení'));
       }
 
-      if (data.downloads) {
-        const download = data.downloads.find(d => d.product_id === productId);
-        if (download) {
-          window.open(download.download_url, '_blank');
-        }
+      const download = data.downloads?.find(d => d.product_id === productId);
+      if (download) {
+        window.open(download.download_url, '_blank');
+      } else {
+        setDownloadError(SOME_PDF_MISSING);
       }
     } catch (err) {
       console.error('Download error:', err);
@@ -362,14 +343,16 @@ const OrderConfirmation = React.memo(() => {
     setDownloadError(null);
 
     try {
-      const { data, error: fnError } = (await supabase.functions.invoke('get-download-url', {
+      const { data, error: fnError } = (await supabaseWithoutSession.functions.invoke('get-download-url', {
         body: { token: downloadToken },
-      })) as { data: GetDownloadUrlResponse; error: EdgeFunctionError | null };
+        timeout: FUNCTION_TIMEOUT_MS,
+      })) as { data: GetDownloadUrlResponse; error: unknown };
 
       if (fnError) {
         throw new Error(await getFunctionErrorMessage(fnError, 'Nepodařilo se získat odkazy ke stažení'));
       }
 
+      if (data.incomplete) setDownloadError(SOME_PDF_MISSING);
       if (data.downloads && data.downloads.length > 0) {
         for (const download of data.downloads) {
           window.open(download.download_url, '_blank');
@@ -393,18 +376,25 @@ const OrderConfirmation = React.memo(() => {
   const handleRetry = useCallback(() => {
     setError(null);
     setLoading(true);
-    // eslint-disable-next-line @typescript-eslint/no-floating-promises -- pre-existing fire-and-forget async function call (handleRetry itself isn't async)
-    fetchOrder();
-  }, [fetchOrder]);
+    setAttempt(n => n + 1);
+  }, []);
 
-  // Loading state
-  if (loading) {
-    return <LoadingState />;
-  }
-
-  // Error state
-  if (error && !order) {
-    return <ErrorState message={error} onRetry={handleRetry} />;
+  if (loading || (error && !order)) {
+    return (
+      <Layout>
+        <PageTitle title="Potvrzení objednávky" noindex />
+        <div className="min-h-screen bg-white flex flex-col items-center justify-center">
+          {/* Oba obaly jsou na stránce vždy: čtečka ohlásí jen změnu obsahu už existující oblasti */}
+          <div role="status">{loading && <LoadingState />}</div>
+          <div role="alert">{!loading && <ErrorState message={error} />}</div>
+          {!loading && (
+            <Button onClick={handleRetry} variant="green" size="md">
+              Zkusit znovu
+            </Button>
+          )}
+        </div>
+      </Layout>
+    );
   }
 
   // Formátování data
@@ -420,14 +410,16 @@ const OrderConfirmation = React.memo(() => {
         year: 'numeric'
       });
 
-  // Počet PDF ke stažení
-  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: pre-existing fallback, left byte-identical
-  const pdfCount = order?.items?.filter(item => item.has_pdf).length || 0;
+  // Počet PDF ke stažení; bez tokenu (PDF přibylo až po nákupu) není co nabídnout
+  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: a missing token must fall through to 0
+  const pdfCount = (downloadToken && order?.items?.filter(item => item.has_pdf).length) || 0;
 
   return (
     <Layout>
       <PageTitle title="Potvrzení objednávky" noindex />
       <div className="min-h-screen bg-white">
+        {/* Tentýž prvek jako při čekání (první v obalu), takže čtečka změnu ohlásí */}
+        <div role="status"><p className="sr-only">Objednávka je připravená.</p></div>
         {/* Hero Success Section */}
         <section className="py-12 lg:py-20 px-4 sm:px-6 lg:px-8">
           <div className="max-w-4xl mx-auto text-center">
@@ -490,12 +482,14 @@ const OrderConfirmation = React.memo(() => {
               </div>
             )}
 
-            {/* Chyba při stažení (např. vypršený odkaz) */}
-            {downloadError && (
-              <p className="mt-4 text-sm text-red-600">
-                {downloadError}
-              </p>
-            )}
+            {/* Chyba při stažení (např. vypršený odkaz); obal je na stránce vždy, viz výš */}
+            <div role="alert" ref={downloadErrorRef}>
+              {downloadError && (
+                <p className="mt-4 text-sm text-red-600">
+                  {downloadError}
+                </p>
+              )}
+            </div>
           </div>
         </section>
 
@@ -592,7 +586,7 @@ const OrderConfirmation = React.memo(() => {
                       key={item.id}
                       item={item}
                       // eslint-disable-next-line @typescript-eslint/no-misused-promises -- pre-existing async handleDownload passed into a void-typed onDownload slot; fire-and-forget is the original behavior
-                      onDownload={item.has_pdf ? handleDownload : null}
+                      onDownload={downloadToken ? handleDownload : null}
                       isDownloading={isDownloading}
                     />
                   ))}
