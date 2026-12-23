@@ -101,6 +101,7 @@ VITE_DEBUG=true
 - [supabase.ts](src/lib/supabase.ts) - Supabase klient
 - [authRequestTimeout.ts](src/lib/authRequestTimeout.ts) - limit 15 s pro požadavky na `/auth/v1/` (v `supabase.ts` předaný jako `global.fetch`); bez něj by visící anonymní přihlášení nechalo checkout a formulář na míru čekat donekonečna
 - [ensureUserId.ts](src/lib/ensureUserId.ts) - najde session zákazníka, bez ní ho anonymně přihlásí (checkout i formulář na míru); po výpadku sítě session nenahradí novou
+- [functionErrors.ts](src/lib/functionErrors.ts) - český text z chybové odpovědi Edge Function (stránka Ke stažení, potvrzení objednávky); anglickou zprávu ze supabase-js zákazník neuvidí
 - [routes.js](src/constants/routes.js) - Definice všech rout (ROUTES objekt)
 - [vite.config.js](vite.config.js) - Build konfigurace, aliasy, chunk splitting
 - Database naming standard: [supabase/CONVENTIONS.md](supabase/CONVENTIONS.md) — vynucováno pgTAP lint guardem
