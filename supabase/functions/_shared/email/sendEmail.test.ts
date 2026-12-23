@@ -343,7 +343,7 @@ Deno.test("sendEmail throws EmailSuppressedError when recipient is suppressed (R
   };
   const supabase = mockSupabase({ "bounced@example.com": "hard_bounce" });
 
-  await assertRejects(
+  const error = await assertRejects(
     () => sendEmail(client, {
       type: 'refund',
       to: 'bounced@example.com',
@@ -351,8 +351,8 @@ Deno.test("sendEmail throws EmailSuppressedError when recipient is suppressed (R
       templateProps: { customerName: 'Jana', orderId: 'order-b', amount: 10 },
     }, { supabase }),
     EmailSuppressedError,
-    "bounced@example.com",
   );
+  assertEquals([error.email, error.message.includes("@")], ["bounced@example.com", false]);
 
   assertEquals(resendCalled, false);
 });
