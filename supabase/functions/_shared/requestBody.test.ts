@@ -9,21 +9,23 @@ const checkout = {
   cancel_url: "http://localhost:5173/kosik",
 };
 
-/** Public function → objects with a value of a wrong type. */
-const WRONG_TYPES: Record<string, unknown[]> = {
+/** Public function → the error for a value of a wrong type, and objects that hold one. */
+const WRONG_TYPES: Record<string, [string, unknown[]][]> = {
   "create-checkout-session": [
-    { ...checkout, line_items: [null] },
-    { ...checkout, line_items: [{ product_id: "x" }] },
-    { ...checkout, success_url: 5 },
-    { ...checkout, cancel_url: 5 },
+    ["Chybí položky k objednání (line_items)", [{ ...checkout, line_items: [null] }, { ...checkout, line_items: [{ product_id: "x" }] }]],
+    ["Nepovolená URL adresa", [{ ...checkout, success_url: 5 }, { ...checkout, cancel_url: 5 }]],
   ],
-  "get-blog-preview": [{ slug: 5, token: 5 }],
-  "get-download-url": [{ token: 5 }],
-  "get-order-by-session": [{ session_id: 5 }],
-  "get-review-request": [{ token: 5 }],
-  "submit-contact-form": [{ ...contact, name: 5 }, { ...contact, email: 5 }, { ...contact, message: 5 }],
-  "submit-review": [{ token: 5 }],
-  "subscribe-newsletter": [{ email: 5, captchaToken: "t" }],
+  "get-blog-preview": [["Missing slug", [{ slug: 5, token: "t" }]], ["Invalid token", [{ slug: "s", token: 5 }]]],
+  "get-download-url": [["Chybí download token", [{ token: 5 }]]],
+  "get-order-by-session": [["Chybí session_id", [{ session_id: 5 }]]],
+  "get-review-request": [["invalid_token", [{ token: 5 }]]],
+  "submit-contact-form": [
+    ["invalid_name", [{ ...contact, name: 5 }]],
+    ["invalid_email", [{ ...contact, email: 5 }]],
+    ["invalid_message", [{ ...contact, message: 5 }]],
+  ],
+  "submit-review": [["invalid_token", [{ token: 5 }]]],
+  "subscribe-newsletter": [["invalid_email", [{ email: 5, captchaToken: "t" }]]],
 };
 
 for (const [name, value] of Object.entries({
@@ -33,7 +35,9 @@ for (const [name, value] of Object.entries({
   STRIPE_SECRET_KEY: "sk_test_fake",
 })) Deno.env.set(name, value);
 Deno.env.delete("SENTRY_DSN");
-globalThis.fetch = () => Promise.resolve(Response.json(true));
+// Stripe wants an object: on anything else its library throws outside the test.
+globalThis.fetch = (input) =>
+  Promise.resolve(Response.json(new Request(input).url.startsWith("https://api.stripe.com/") ? {} : true));
 
 type Fetch = (req: Request) => Promise<Response>;
 const handlers: Record<string, Fetch> = {};
@@ -48,12 +52,17 @@ try {
 }
 
 for (const [name, wrongTypes] of Object.entries(WRONG_TYPES)) {
+  const answer = async (body: string) => {
+    const res = await handlers[name](
+      new Request(`http://localhost/${name}`, { method: "POST", headers: { apikey: "sb_publishable_test" }, body }),
+    );
+    return { status: res.status, error: (await res.json()).error };
+  };
+
   Deno.test(`${name}: a damaged body gets 400`, async () => {
-    for (const body of ["", "not json", "null", "5", "[]", "{}", ...wrongTypes.map((value) => JSON.stringify(value))]) {
-      const res = await handlers[name](
-        new Request(`http://localhost/${name}`, { method: "POST", headers: { apikey: "sb_publishable_test" }, body }),
-      );
-      assertEquals(res.status, 400, `${body} → ${await res.text()}`);
+    for (const body of ["", "not json", "null", "5", "[]", "{}"]) assertEquals((await answer(body)).status, 400, body);
+    for (const [error, values] of wrongTypes) {
+      for (const body of values.map((value) => JSON.stringify(value))) assertEquals(await answer(body), { status: 400, error }, body);
     }
   });
 }
@@ -66,6 +75,6 @@ Deno.test("functions read JSON through readJsonObject", async () => {
     if (!isDirectory || name.startsWith("_")) continue;
     if (/\breq(uest)?\.json\(/.test(await Deno.readTextFile(new URL(`${name}/index.ts`, functions)))) own.push(name);
   }
-  // These three have a check of their own.
+  // These three catch broken JSON themselves; only submit-review also refuses null.
   assertEquals(own.sort(), ["create-invoice", "ecomail-sync", "submit-review"]);
 });
