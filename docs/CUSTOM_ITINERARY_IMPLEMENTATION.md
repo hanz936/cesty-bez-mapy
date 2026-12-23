@@ -161,7 +161,7 @@ supabase migration up 013_customers_auth_sync
 - ✅ RLS policies use `auth_user_id = auth.uid()` (NOT `customer_id`!)
 - ✅ Works for both anonymous and permanent users
 
-**RLS rules valid today** (source: `supabase/migrations/20261222200000_restrict_order_writes.sql`; SELECT and DELETE come from the baseline):
+**RLS rules valid today** (source: `supabase/migrations/20261223081845_restrict_order_writes.sql`; SELECT and DELETE come from the baseline):
 1. INSERT: signed-in customers (anonymous users included), only their own request with status `new` and no final PDF, and only the columns the web form sends
 2. SELECT: customers see only their own requests, admins see all
 3. UPDATE: admins only
