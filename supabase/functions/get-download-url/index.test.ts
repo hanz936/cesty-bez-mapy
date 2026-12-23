@@ -7,7 +7,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 Object.defineProperty(Deno, "serve", { value: () => {} });
 const { handleGetDownloadUrl } = await import("./index.ts");
 
-const TOKEN = "secret-token";
+const TOKEN = "secretToken";
 const EMAIL = "jana@example.com";
 const guide = (id: string, order_id = "order") => ({ order_id, product_id: id, products: { id, title: `Guide ${id}`, pdf_url: `${id}.pdf` } });
 const TRY_AGAIN = { error: "PDF se teď nepodařilo připravit. Zkus to prosím za chvíli znovu." };
@@ -23,6 +23,8 @@ let down: string[];
 /** Files that storage cannot sign; "*" is an outage. */
 let unsigned: string[];
 let sentry: string[];
+/** Writes to the database: address after /rest/v1/ and body. */
+let writes: [string, Row][];
 let sentryDown: boolean;
 /** Reports on their way to Sentry now, and the most at once. */
 let sending: number;
@@ -49,7 +51,10 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (unsigned.includes(name)) return json({ statusCode: "404", error: "not_found", message: "Object not found" }, 400);
     return json({ signedURL: `/object/sign/${name}?token=signed` });
   }
-  if (req.method !== "GET") return json(null);
+  if (req.method !== "GET") {
+    writes.push([url.href.split("/rest/v1/")[1], await req.json()]);
+    return json(null);
+  }
   if (down.includes(name)) return json({ code: "XX000", message: `no answer from ${req.url}`, details: null, hint: null }, 500);
   const filters = [...url.searchParams].filter(([, value]) => value.startsWith("eq."));
   const rows = tables[name].filter((row) => filters.every(([column, value]) => `eq.${row[column]}` === value));
@@ -72,15 +77,16 @@ function reset(token: Row = productToken) {
   down = [];
   unsigned = [];
   sentry = [];
+  writes = [];
   sentryDown = false;
   sending = sendingMost = 0;
 }
 
-async function download() {
+async function download(token = TOKEN) {
   Deno.env.set("SENTRY_DSN", "https://key@o1.ingest.sentry.io/1");
   try {
     const res = await handleGetDownloadUrl(
-      new Request("http://localhost/get-download-url", { method: "POST", body: JSON.stringify({ token: TOKEN }) }),
+      new Request("http://localhost/get-download-url", { method: "POST", body: JSON.stringify({ token }) }),
       { supabaseAdmin },
     );
     return { status: res.status, body: await res.json() };
@@ -103,6 +109,19 @@ test("both guides can be downloaded", async () => {
   assertEquals(body.downloads.map((d: Row) => d.product_id), ["a", "b"]);
   assertEquals([body.incomplete, body.expires_in], [false, 3600]);
   assertEquals(reports(), []);
+  assertEquals(writes.map(([target, row]) => [target, Object.keys(row)]), [
+    ["download_tokens?id=eq.row", ["last_downloaded_at"]],
+    ["rpc/increment_download_count", ["token_id"]],
+  ]);
+  assertEquals(writes[1][1].token_id, "row");
+});
+
+test("a product that has no PDF does not make the order incomplete", async () => {
+  reset();
+  tables.order_items.push({ ...guide("d"), products: { id: "d", title: "Guide d", pdf_url: null } });
+  const { status, body } = await download();
+  assertEquals([status, body.downloads.length, body.incomplete], [200, 2, false]);
+  assertEquals(reports(), []);
 });
 
 test("itinerary can be downloaded", async () => {
@@ -120,6 +139,14 @@ test("unknown token is 404, expired one is 410", async () => {
   reset({ ...productToken, expires_at: "2020-01-01T00:00:00Z" });
   assertEquals(await download(), { status: 410, body: { error: "Platnost odkazu ke stažení vypršela" } });
   assertEquals(reports(), []);
+});
+
+test("a text that cannot be a token is 404 without a query", async () => {
+  reset();
+  down = ["download_tokens"];
+  for (const token of ["a\0b", "a".repeat(129), `${TOKEN}.`]) {
+    assertEquals(await download(token), { status: 404, body: { error: "Neplatný download token" } });
+  }
 });
 
 test("a failed query or signing is 500 with a text that asks to try again", async () => {
@@ -168,7 +195,7 @@ test("every PDF that cannot be signed is reported on its own", async () => {
   unsigned = ["*"];
   assertEquals((await download()).status, 500);
   assertEquals(reports(), [["pdf_not_signed", "get-download-url", "a"], ["pdf_not_signed", "get-download-url", "b"]]);
-  // Together: an unreachable Sentry then costs the customer one timeout, not one for each PDF.
+  // Together, so that an unreachable Sentry does not cost the customer a timeout for each PDF.
   assertEquals(sendingMost, 2);
   reset(itineraryToken);
   unsigned = ["*"];
