@@ -69,25 +69,34 @@ export function CartProvider({ children }: CartProviderProps) {
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [isInitialized, setIsInitialized] = useState(false);
 
-  // Načtení košíku z localStorage při prvním renderování
+  // Načtení košíku z localStorage při prvním renderování a po obnovení stránky tlačítkem Zpět
+  // (obnovená stránka má košík z okamžiku odchodu, úložiště se mezitím mohlo změnit).
   useEffect(() => {
-    try {
-      const savedCart = localStorage.getItem(CART_STORAGE_KEY);
-      if (savedCart) {
-        // JSON.parse vrací `any`; obsah localStorage nemá běhový shape-check
-        // (jen Array.isArray) ani před migrací neměl — assertion odpovídá
-        // vzoru z ares.ts/blog.ts, běhové chování beze změny.
-        const parsed = JSON.parse(savedCart) as CartItem[];
-        // Validace dat
-        if (Array.isArray(parsed)) {
-          setCartItems(parsed);
+    const loadCart = () => {
+      try {
+        const savedCart = localStorage.getItem(CART_STORAGE_KEY);
+        if (savedCart) {
+          // JSON.parse vrací `any`; obsah localStorage nemá běhový shape-check
+          // (jen Array.isArray) ani před migrací neměl — assertion odpovídá
+          // vzoru z ares.ts/blog.ts, běhové chování beze změny.
+          const parsed = JSON.parse(savedCart) as CartItem[];
+          // Validace dat
+          if (Array.isArray(parsed)) {
+            setCartItems(parsed);
+          }
         }
+      } catch (error) {
+        console.error('Chyba při načítání košíku z localStorage:', error);
+        localStorage.removeItem(CART_STORAGE_KEY);
       }
-    } catch (error) {
-      console.error('Chyba při načítání košíku z localStorage:', error);
-      localStorage.removeItem(CART_STORAGE_KEY);
-    }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) loadCart();
+    };
+    loadCart();
     setIsInitialized(true);
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
   }, []);
 
   // Uložení košíku do localStorage při změně
