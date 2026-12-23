@@ -168,8 +168,11 @@ it.each([
   expect(trackEvent).toHaveBeenCalledTimes(purchases);
 });
 
-it('does not show the order of a payment that has changed', async () => {
-  answers(() => new Promise((resolve) => setTimeout(() => resolve(completed()), 500)), processing);
+it.each([
+  ['the order', completed],
+  ['an error', () => ({ data: null, error: null })],
+])('does not show %s of a payment that has changed', async (_case, answer) => {
+  answers(() => new Promise((resolve) => setTimeout(() => resolve(answer()), 500)), processing);
   render(
     <MemoryRouter initialEntries={['/potvrzeni?session_id=cs_test_1']}>
       <OrderConfirmation />
@@ -180,6 +183,7 @@ it('does not show the order of a payment that has changed', async () => {
   fireEvent.click(screen.getByRole('link', { name: 'jiná platba' }));
   await wait(3000);
   expect(orderIsShown()).toBe(false);
+  expect(screen.getByRole('alert')).toBeEmptyDOMElement();
 });
 
 it('ignores the text of a refusal that arrives after the payment changed', async () => {
@@ -234,7 +238,7 @@ it.each([
 });
 
 it.each([
-  ['an order with a PDF but without a token', true, 'Průvodce odsud stáhnout nejde. Zkus odkaz z potvrzovacího e-mailu (platí 7 dní od nákupu), nebo napiš na cestybezmapy@gmail.com.'],
+  ['an order with a PDF but without a token', true, 'Průvodce odsud stáhnout nejde. Napiš prosím na cestybezmapy@gmail.com, spolu to vyřešíme.'],
   ['an order without a PDF', false, 'Tvá objednávka neobsahuje žádné PDF soubory ke stažení.'],
 ])('offers no download for %s and says why', async (_case, has_pdf, text) => {
   const { data, error } = completed();

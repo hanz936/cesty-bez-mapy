@@ -41,7 +41,7 @@ interface OrderConfirmationOrderData {
   items: OrderConfirmationItem[];
 }
 
-// `data` z `supabase.functions.invoke('get-order-by-session', ...)` — kód dále čte `data.status`/
+// `data` z volání `get-order-by-session` — kód dále čte `data.status`/
 // `data.order`/`data.download_token` BEZ optional chaining (žádná runtime kontrola `!data` dřív
 // neexistovala), proto je `data` typováno jako NON-null (viz brief T12 + ledger).
 // Diskriminovaná unie dle `status`: edge funkce vrací `order`/`download_token`/`download_expires_at`
@@ -58,7 +58,7 @@ type GetOrderBySessionResponse =
       download_expires_at?: string | null;
     };
 
-// Tvar odpovědi edge funkce `get-download-url` — komponenta čte jen `downloads` (product_id/download_url),
+// Tvar odpovědi edge funkce `get-download-url` — komponenta čte jen `downloads` (product_id/download_url) a `incomplete`,
 // ne celý server-side `GetDownloadResponse` kontrakt (na rozdíl od Stahnout.tsx, který čte i success/asset_type/error).
 interface DownloadUrlItem {
   product_id: string | null;
@@ -248,6 +248,7 @@ const OrderConfirmation = React.memo(() => {
       throw new Error('Neočekávaná odpověď od serveru');
     } catch (err) {
       console.error('Error fetching order:', err);
+      if (run.cancelled) return true;
       setError(NOT_VERIFIED);
       setLoading(false);
       return true;
@@ -537,9 +538,9 @@ const OrderConfirmation = React.memo(() => {
                   </>
                 ) : (
                   <p className="text-gray-600">
-                    {/* Token chybí, když PDF přibylo až po nákupu nebo když už byl po vypršení smazaný */}
+                    {/* Token chybí, když PDF přibylo až po nákupu nebo když už byl po vypršení smazaný; odkaz z e-mailu pak také nepomůže */}
                     {pdfCount > 0
-                      ? 'Průvodce odsud stáhnout nejde. Zkus odkaz z potvrzovacího e-mailu (platí 7 dní od nákupu), nebo napiš na cestybezmapy@gmail.com.'
+                      ? 'Průvodce odsud stáhnout nejde. Napiš prosím na cestybezmapy@gmail.com, spolu to vyřešíme.'
                       : 'Tvá objednávka neobsahuje žádné PDF soubory ke stažení.'}
                   </p>
                 )}
