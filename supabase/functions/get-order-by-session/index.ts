@@ -11,7 +11,7 @@ import Stripe from "https://esm.sh/stripe@22.2.0?target=denonext";
 import { type QueryData, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type { Database } from "../_shared/database.types.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logInfo, logWarn, logError, maskEmail } from "../_shared/log.ts";
 
 const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
@@ -24,12 +24,10 @@ interface GetOrderRequest {
 
 serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, ctx) => {
   try {
-    // Parse request body
-    const body: GetOrderRequest = await req.json();
-    const { session_id } = body;
+    const { session_id } = await readJsonObject<GetOrderRequest>(req);
 
     // Validace
-    if (!session_id) {
+    if (!session_id || typeof session_id !== "string") {
       return jsonResponse({ error: "Chybí session_id" }, 400, {});
     }
 

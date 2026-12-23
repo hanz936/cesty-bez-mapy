@@ -11,7 +11,7 @@ import { type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { sendEmail, makeResendClient } from "../_shared/email/sendEmail.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
 import { assertAdmin } from "../_shared/assertAdmin.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logInfo, logError } from "../_shared/log.ts";
 import { buildDownloadUrl } from "../_shared/emailLinks.ts";
 import type { Database } from "../_shared/database.types.ts";
@@ -26,7 +26,7 @@ serveEdge({ auth: "user", fnName: "send-custom-itinerary-email" }, async (req, c
     const gate = await assertAdmin(ctx, {});
     if (!gate.ok) return gate.response;
 
-    const body: RequestBody = await req.json();
+    const body = await readJsonObject<RequestBody>(req);
     const { request_id, force = false } = body;
     if (!request_id) {
       return jsonResponse({ error: "Missing request_id" }, 400, {});

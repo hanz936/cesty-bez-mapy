@@ -9,7 +9,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type { Database } from "../_shared/database.types.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -19,7 +19,7 @@ serveEdge({ auth: "publishable", fnName: "get-blog-preview" }, async (req, ctx) 
   }
 
   try {
-    const { slug, token } = await req.json().catch(() => ({}));
+    const { slug, token } = await readJsonObject<{ slug: unknown; token: unknown }>(req);
     if (!slug || typeof slug !== "string") {
       return jsonResponse({ error: "Missing slug" }, 400, {}, { "Cache-Control": "no-store" });
     }

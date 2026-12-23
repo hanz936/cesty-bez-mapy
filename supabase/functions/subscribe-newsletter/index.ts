@@ -2,7 +2,7 @@ import { verifyTurnstile } from "../_shared/verifyTurnstile.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
 import { makeEcomailClient, getEcomailListId } from "../_shared/ecomail/config.ts";
 import { processNewsletterSignup } from "./lib.ts";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { logWarn, logError } from "../_shared/log.ts";
 
 interface Body { email?: string; captchaToken?: string; privacy_policy_version?: string }
@@ -12,10 +12,9 @@ const MAX_EMAIL = 320;
 serveEdge({ auth: "publishable", fnName: "subscribe-newsletter" }, async (req, ctx) => {
   if (req.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405, {});
 
-  let body: Body;
-  try { body = await req.json(); } catch { return jsonResponse({ error: "invalid_json" }, 400, {}); }
+  const body = await readJsonObject<Body>(req);
 
-  const email = (body.email ?? "").trim().toLowerCase();
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   if (!email || email.length > MAX_EMAIL || !EMAIL_RE.test(email)) {
     return jsonResponse({ error: "invalid_email" }, 400, {});
   }

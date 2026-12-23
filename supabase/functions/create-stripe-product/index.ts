@@ -7,11 +7,11 @@
 // ================================================
 
 import Stripe from "https://esm.sh/stripe@22.2.0?target=denonext";
-import { jsonResponse } from "../_shared/http.ts";
+import { jsonResponse, readJsonObject } from "../_shared/http.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
 import { assertAdmin } from "../_shared/assertAdmin.ts";
 import { logError } from "../_shared/log.ts";
-import { syncProduct } from "./lib.ts";
+import { type SyncRequest, syncProduct } from "./lib.ts";
 
 const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
   apiVersion: "2026-05-27.dahlia",
@@ -24,7 +24,7 @@ serveEdge({ auth: "user", fnName: "create-stripe-product" }, async (req, ctx) =>
     const gate = await assertAdmin(ctx, {});
     if (!gate.ok) return gate.response;
 
-    return await syncProduct(ctx.supabaseAdmin, stripe, await req.json());
+    return await syncProduct(ctx.supabaseAdmin, stripe, await readJsonObject<SyncRequest>(req));
   } catch (error) {
     logError("create_stripe_product_failed", {
       error: error instanceof Error ? error.message : String(error),
