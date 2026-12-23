@@ -16,9 +16,12 @@ import { logInfo, logWarn, logError, maskEmail, queryError } from "../_shared/lo
 
 const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
   apiVersion: "2026-05-27.dahlia",
-  // The default of 80 s and two repeats outlasts Supabase, which ends the request with 504 after 150 s.
+  // The library tries three times and the web waits 20 s for all of it. The default is 80 s for one try.
   timeout: 5000,
 });
+
+/** Stripe's library puts the ID into the address as it is. Stripe promises no more than 255 characters. */
+const SESSION_ID_RE = /^\w{1,255}$/;
 
 interface GetOrderRequest {
   session_id: string;
@@ -37,6 +40,10 @@ export async function handleGetOrderBySession(req: Request, ctx: GetOrderBySessi
     // Validace
     if (!session_id || typeof session_id !== "string") {
       return jsonResponse({ error: "Chybí session_id" }, 400, {});
+    }
+
+    if (!SESSION_ID_RE.test(session_id)) {
+      return jsonResponse({ error: "Neplatná platební session" }, 404, {});
     }
 
     logInfo("looking_up_order_for_session", { sessionId: session_id });

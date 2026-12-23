@@ -7,7 +7,8 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 Object.defineProperty(Deno, "serve", { value: () => {} });
 const { handleGetDownloadUrl } = await import("./index.ts");
 
-const TOKEN = "secretToken";
+/** As long as a real one and with the same characters. */
+const TOKEN = "aB3".repeat(16);
 const EMAIL = "jana@example.com";
 const guide = (id: string, order_id = "order") => ({ order_id, product_id: id, products: { id, title: `Guide ${id}`, pdf_url: `${id}.pdf` } });
 const TRY_AGAIN = { error: "PDF se teď nepodařilo připravit. Zkus to prosím za chvíli znovu." };

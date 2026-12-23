@@ -12,6 +12,10 @@ let tables: Record<string, Row[]>;
 /** Tables that answer with an error. */
 let down: string[];
 let stripe: { status: number; body: unknown };
+/** How a request to Stripe ends when no answer comes. */
+let noAnswer: ((init?: RequestInit) => Promise<Response>) | undefined;
+/** Requests sent to Stripe. */
+let tries: number;
 
 // stripe-should-retry: the SDK would otherwise wait and repeat a failed request.
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "stripe-should-retry": "false" } });
@@ -19,7 +23,10 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
   const req = new Request(input, init);
   const url = new URL(req.url);
-  if (url.host === "api.stripe.com") return Promise.resolve(json(stripe.body, stripe.status));
+  if (url.host === "api.stripe.com") {
+    tries++;
+    return noAnswer?.(init) ?? Promise.resolve(json(stripe.body, stripe.status));
+  }
   const name = url.pathname.split("/").pop()!;
   if (down.includes(name)) return Promise.resolve(json({ code: "XX000", message: "db down", details: null, hint: null }, 500));
   const filters = [...url.searchParams].filter(([, value]) => value.startsWith("eq."));
@@ -38,13 +45,15 @@ const { handleGetOrderBySession } = await import("./index.ts");
 const supabaseAdmin = createClient("http://supabase.test", "fake", { auth: { persistSession: false, autoRefreshToken: false } });
 
 function reset() {
+  noAnswer = undefined;
+  tries = 0;
   stripe = {
     status: 200,
     body: { id: "cs_test_1", object: "checkout.session", payment_status: "paid", payment_intent: "pi_1", customer_details: { email: EMAIL } },
   };
   // The second order belongs to someone else, although with the same e-mail.
   const order = { id: "order", stripe_payment_id: "pi_1", customer_email: EMAIL, customer_name: "Jana", total_amount: 100, status: "completed", created_at: "2026-12-23" };
-  const token = { order_id: "order", token: "token", expires_at: null, created_at: "2026-12-23" };
+  const token = { order_id: "order", token: "token", expires_at: "2026-12-30", created_at: "2026-12-23" };
   const item = { order_id: "order", id: "item", quantity: 1, price_at_purchase: 100, products: { id: "a", title: "Guide", duration: null, image_url: null, pdf_url: "a.pdf" } };
   tables = {
     orders: [order, { ...order, id: "other", stripe_payment_id: "pi_2" }],
@@ -54,9 +63,9 @@ function reset() {
   down = [];
 }
 
-async function lookUp() {
+async function lookUp(session_id = "cs_test_1") {
   const res = await handleGetOrderBySession(
-    new Request("http://localhost/get-order-by-session", { method: "POST", body: JSON.stringify({ session_id: "cs_test_1" }) }),
+    new Request("http://localhost/get-order-by-session", { method: "POST", body: JSON.stringify({ session_id }) }),
     { supabaseAdmin },
   );
   return { status: res.status, body: await res.json() };
@@ -64,8 +73,9 @@ async function lookUp() {
 
 Deno.test("paid order comes with its items and token", async () => {
   reset();
-  const { status, body } = await lookUp();
-  assertEquals([status, body.status, body.order.items.length, body.download_token], [200, "completed", 1, "token"]);
+  const item = { id: "a", title: "Guide", duration: null, image_url: null, price: 100, quantity: 1, has_pdf: true };
+  const order = { id: "order", customer_email: EMAIL, customer_name: "Jana", total_amount: 100, created_at: "2026-12-23", items: [item] };
+  assertEquals(await lookUp(), { status: 200, body: { status: "completed", order, download_token: "token", download_expires_at: "2026-12-30" } });
 });
 
 Deno.test("an unpaid session gets no order", async () => {
@@ -74,17 +84,43 @@ Deno.test("an unpaid session gets no order", async () => {
   assertEquals(await lookUp(), { status: 200, body: { status: "pending", message: "Platba ještě nebyla dokončena" } });
 });
 
-Deno.test("a silent Stripe is given up after 5 seconds", async () => {
-  reset();
-  const limits: unknown[] = [];
+Deno.test("a silent or unreachable Stripe ends as 500 within the 20 seconds of the web", async () => {
   const { setTimeout } = globalThis;
-  globalThis.setTimeout = ((run: () => void, ms?: number) => (limits.push(ms), setTimeout(run, ms))) as typeof setTimeout;
-  try {
-    await lookUp();
-  } finally {
-    globalThis.setTimeout = setTimeout;
+  const cases: Record<string, typeof noAnswer> = {
+    silent: (init) => new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason))),
+    unreachable: () => Promise.reject(new TypeError("connection refused")),
+  };
+  for (const [name, answer] of Object.entries(cases)) {
+    reset();
+    noAnswer = answer;
+    // Every wait passes at once and is only added up.
+    let waited = 0;
+    globalThis.setTimeout = ((run: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+      waited += ms;
+      return setTimeout(run, 0, ...args);
+    }) as typeof setTimeout;
+    try {
+      assertEquals(await lookUp(), { status: 500, body: PAYMENT_UNKNOWN }, name);
+    } finally {
+      globalThis.setTimeout = setTimeout;
+    }
+    assertEquals([tries, waited < 17_000], [3, true], `${name}: ${waited} ms`);
   }
-  assertEquals(limits, [5000]);
+});
+
+Deno.test("an order with another e-mail than the payment is refused", async () => {
+  for (const customer_details of [{ email: "someone@example.com" }, { email: null }, null]) {
+    reset();
+    stripe.body = { ...(stripe.body as Row), customer_details };
+    assertEquals(await lookUp(), { status: 403, body: { error: "Přístup odepřen" } });
+  }
+});
+
+Deno.test("a text that cannot be a session ID is 404 without a request to Stripe", async () => {
+  for (const id of ["cs_test_1/line_items", "cs_test_1?limit=1", "..", "a".repeat(256)]) {
+    reset();
+    assertEquals([await lookUp(id), tries], [{ status: 404, body: { error: "Neplatná platební session" } }, 0], id);
+  }
 });
 
 Deno.test("404 only when Stripe refuses the session ID itself", async () => {
