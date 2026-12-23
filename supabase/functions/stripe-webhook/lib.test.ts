@@ -16,35 +16,32 @@ import {
   readPaidLines,
 } from "./lib.ts";
 
+const guide = (id: string) => ({ id, slug: "pruvodce" });
+const itinerary = (id: string) => ({ id, slug: "itinerar-na-miru" });
+
 Deno.test("decideEmailTypes: all standard products → OrderConfirmation only", () => {
-  const decision = decideEmailTypes(["p1", "p2"], {});
+  const decision = decideEmailTypes([guide("p1"), guide("p2")]);
   assertEquals(decision.hasStandardProducts, true);
   assertEquals(decision.hasCustomItinerary, false);
   assertEquals([...decision.standardProductIds].sort(), ["p1", "p2"]);
 });
 
 Deno.test("decideEmailTypes: all custom itinerary → CustomItineraryReceived only", () => {
-  const decision = decideEmailTypes(
-    ["p-custom-1", "p-custom-2"],
-    { "p-custom-1": "req-1", "p-custom-2": "req-2" }
-  );
+  const decision = decideEmailTypes([itinerary("p-custom")]);
   assertEquals(decision.hasStandardProducts, false);
   assertEquals(decision.hasCustomItinerary, true);
   assertEquals(decision.standardProductIds.size, 0);
 });
 
 Deno.test("decideEmailTypes: mixed cart (standard + custom) → both emails", () => {
-  const decision = decideEmailTypes(
-    ["p-standard", "p-custom"],
-    { "p-custom": "req-1" }
-  );
+  const decision = decideEmailTypes([guide("p-standard"), itinerary("p-custom")]);
   assertEquals(decision.hasStandardProducts, true);
   assertEquals(decision.hasCustomItinerary, true);
   assertEquals([...decision.standardProductIds], ["p-standard"]);
 });
 
 Deno.test("decideEmailTypes: empty product list → no emails", () => {
-  const decision = decideEmailTypes([], {});
+  const decision = decideEmailTypes([]);
   assertEquals(decision.hasStandardProducts, false);
   assertEquals(decision.hasCustomItinerary, false);
 });

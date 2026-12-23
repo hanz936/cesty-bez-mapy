@@ -599,11 +599,6 @@ async function handleCheckoutCompleted(
   }
   const { order_id: orderId, was_created: wasCreated } = rpc;
 
-  // Itinerář pro e-maily je jen žádost, kterou databáze opravdu propojila.
-  const linked = new Set(rpc.linked_request_ids);
-  const linkedRequests = Object.fromEntries(
-    Object.entries(customRequestsMapping).filter(([, requestId]) => linked.has(requestId)),
-  );
   logInfo("checkout_processing_completed", {
     session_id: session.id,
     order_id: orderId,
@@ -629,8 +624,6 @@ async function handleCheckoutCompleted(
       totalAmount,
       products,
       orderItems,
-      productIds,
-      customRequestsMapping: linkedRequests,
       downloadToken: downloadTokenString,
       metadata: metadata as Record<string, string>,
     });
@@ -643,7 +636,8 @@ async function handleCheckoutCompleted(
   }
 
   // Až po naplánování follow-upů: hlášení čeká na odeslání a nesmí je zdržet.
-  if (Object.keys(linkedRequests).length < Object.keys(customRequestsMapping).length) {
+  const linked = new Set(rpc.linked_request_ids);
+  if (Object.values(customRequestsMapping).some((requestId) => !linked.has(requestId))) {
     logError("checkout_request_not_linked", { order_id: orderId });
     await reportProblem("checkout_request_not_linked", { fn: "stripe-webhook", stripe_event_id: eventId });
   }
@@ -771,10 +765,8 @@ interface CheckoutEmailContext {
   customerEmail: string;
   customerName: string;
   totalAmount: number;
-  products: Array<{ id: string; title: string }>;
+  products: Array<{ id: string; title: string; slug: string }>;
   orderItems: Array<{ product_id: string; quantity: number; price_at_purchase: number }>;
-  productIds: string[];
-  customRequestsMapping: Record<string, string>;
   downloadToken: string | null;
 }
 
@@ -788,7 +780,7 @@ async function sendCheckoutEmails(ctx: CheckoutEmailContext): Promise<void> {
     return;
   }
 
-  const decision = decideEmailTypes(ctx.productIds, ctx.customRequestsMapping);
+  const decision = decideEmailTypes(ctx.products);
   const items = buildOrderConfirmationItems(
     ctx.products,
     ctx.orderItems,
@@ -860,7 +852,7 @@ async function sendAdminNotification(ctx: FollowUpContext): Promise<void> {
   const recipients = parseAdminRecipients(
     Deno.env.get("ADMIN_NOTIFICATION_EMAIL")
   );
-  const decision = decideEmailTypes(ctx.productIds, ctx.customRequestsMapping);
+  const decision = decideEmailTypes(ctx.products);
   const items = buildAdminNotificationItems(ctx.products, ctx.orderItems);
   const adminOrderUrl = buildAdminOrderUrl(
     Deno.env.get("ADMIN_PANEL_URL"),

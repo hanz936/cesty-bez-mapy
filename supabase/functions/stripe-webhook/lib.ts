@@ -29,21 +29,22 @@ export interface EmailDecision {
   standardProductIds: Set<string>;
 }
 
+const ITINERARY_SLUG = "itinerar-na-miru";
+
 // Decide which emails to send based on product mix:
 // - standard products (file downloads) → OrderConfirmation
-// - custom itinerary products (planning needed) → CustomItineraryReceived
+// - custom itinerary product (planning needed) → CustomItineraryReceived
 // - mixed cart → both
+// Rozhoduje zaplacený produkt, ne to, jestli se k němu propojila žádost.
 export function decideEmailTypes(
-  productIds: string[],
-  customRequestsMapping: Record<string, string>
+  products: Array<{ id: string; slug: string }>
 ): EmailDecision {
-  const customProductIds = new Set(Object.keys(customRequestsMapping));
   const standardProductIds = new Set(
-    productIds.filter((id) => !customProductIds.has(id))
+    products.filter((p) => p.slug !== ITINERARY_SLUG).map((p) => p.id)
   );
   return {
     hasStandardProducts: standardProductIds.size > 0,
-    hasCustomItinerary: customProductIds.size > 0,
+    hasCustomItinerary: products.some((p) => p.slug === ITINERARY_SLUG),
     standardProductIds,
   };
 }
