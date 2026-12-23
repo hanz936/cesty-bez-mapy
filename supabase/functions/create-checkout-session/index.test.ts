@@ -220,3 +220,43 @@ Deno.test("the user id is taken only in the auth mode user", async () => {
   assertEquals((await checkout([{ product_id: GUIDE }], { mode: "publishable" })).status, 200);
   assertEquals(sessions[0].has("metadata[supabase_user_id]"), false);
 });
+
+const INVALID_DETAILS = "Některý z údajů je neplatný nebo příliš dlouhý.";
+const LONG = "a".repeat(501);
+
+Deno.test("a detail Stripe cannot take as metadata is refused", async () => {
+  const company = (field: string, value: unknown) => ({ billing: { is_company: true, ...BILLING, [field]: value } });
+  for (const body of [
+    { customer_name: LONG },
+    { customer_name: { first: "Jana" } },
+    { customer_name: ["Jana"] },
+    { marketing_consent: true, privacy_policy_version: LONG },
+    { marketing_consent: true, privacy_policy_version: 5 },
+    ...Object.keys(BILLING).map((field) => company(field, LONG)),
+    company("company_dic", 0),
+    company("billing_city", { name: "Praha" }),
+  ]) {
+    await assertRefused(INVALID_DETAILS, [{ product_id: GUIDE }], { body });
+  }
+});
+
+Deno.test("an e-mail Stripe cannot take is refused", async () => {
+  for (const customer_email of [5, 0, ["jana@example.com"], "jana", `${LONG}@example.com`]) {
+    await assertRefused(INVALID_DETAILS, [{ product_id: GUIDE }], { body: { customer_email } });
+  }
+});
+
+Deno.test("a name of 500 characters and a correct e-mail reach Stripe", async () => {
+  const customer_name = "a".repeat(500);
+  const { status } = await checkout([{ product_id: GUIDE }], { body: { customer_name, customer_email: "jana@example.com" } });
+  assertEquals(status, 200);
+  assertEquals(sessions[0].get("metadata[customer_name]"), customer_name);
+  assertEquals(sessions[0].get("customer_email"), "jana@example.com");
+});
+
+Deno.test("an empty e-mail is left for Stripe to collect", async () => {
+  for (const customer_email of ["", null]) {
+    assertEquals((await checkout([{ product_id: GUIDE }], { body: { customer_email } })).status, 200);
+    assertEquals(sessions[0].has("customer_email"), false);
+  }
+});

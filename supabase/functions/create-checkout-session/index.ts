@@ -64,6 +64,7 @@ interface CreateCheckoutRequest {
 // Jen malá písmena, jak ID vrací databáze: webhook podle něj pozná propojenou žádost.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ITINERARY_SLUG = "itinerar-na-miru";
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Pokladna přijme jen vlastní, dosud nezaplacenou žádost u itineráře na míru.
 async function checkItineraryRequest(
@@ -281,6 +282,13 @@ export async function handleCreateCheckoutSession(req: Request, ctx: CreateCheck
       metadata.consent_ip = consentIp;
       metadata.consent_ua = consentUa;
       metadata.privacy_policy_version = privacy_policy_version ?? "unknown";
+    }
+
+    // Co Stripe nepřijme (metadata jen text do 500 znaků, vadný e-mail), by skončilo jako naše 500.
+    const fits = (value: unknown) => typeof value === "string" && value.length <= 500;
+    const email: unknown = customer_email ?? "";
+    if (!Object.values(metadata).every(fits) || (email !== "" && !(fits(email) && EMAIL_RE.test(email as string)))) {
+      return jsonResponse({ error: "Některý z údajů je neplatný nebo příliš dlouhý." }, 400, {});
     }
 
     // Vytvoření Stripe Checkout Session
