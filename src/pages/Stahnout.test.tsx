@@ -6,11 +6,11 @@ import { SOME_PDF_MISSING } from '../lib/functionErrors';
 import Stahnout from './Stahnout';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('../lib/supabase', () => ({ supabase: { functions: { invoke } } }));
+vi.mock('../lib/supabase', () => ({ supabaseWithoutSession: { functions: { invoke } } }));
 vi.mock('../components/layout/Layout', () => ({ default: ({ children }: { children: React.ReactNode }) => children }));
 
 const open = () => render(<MemoryRouter initialEntries={['/stahnout?token=t']}><Stahnout /></MemoryRouter>);
-const ready = (incomplete: boolean) => ({
+const ready = (incomplete?: true) => ({
   data: {
     success: true,
     asset_type: 'product_pdf',
@@ -44,6 +44,12 @@ it('shows a Czech text without a connection', async () => {
   expect(await screen.findByText('Nepodařilo se načíst odkaz ke stažení.')).toBeInTheDocument();
 });
 
+it('shows a Czech text when the request cannot be made', async () => {
+  invoke.mockRejectedValue(new Error('Boom'));
+  open();
+  expect(await screen.findByText('Nepodařilo se načíst odkaz ke stažení.')).toBeInTheDocument();
+});
+
 it('offers the guides that are ready and says that one is missing', async () => {
   invoke.mockResolvedValue(ready(true));
   open();
@@ -51,24 +57,34 @@ it('offers the guides that are ready and says that one is missing', async () => 
   expect(screen.getByRole('alert')).toHaveTextContent(SOME_PDF_MISSING);
 });
 
-it('ignores an answer to the link that was open before', async () => {
-  let finish!: (answer: unknown) => void;
-  invoke.mockReturnValueOnce(new Promise((resolve) => (finish = resolve))).mockReturnValue(new Promise(vi.fn()));
+it.each([
+  ['answer', (late: Promise<void>) => late.then(() => ready())],
+  [
+    'text of the refusal',
+    (late: Promise<void>) => {
+      const body = { json: () => late.then(() => ({ error: 'Neplatný download token' })) };
+      return Promise.resolve({ data: null, error: new FunctionsHttpError(body) });
+    },
+  ],
+])('ignores the %s that comes after the link has changed', async (_case, answer) => {
+  let finish!: () => void;
+  invoke.mockReturnValueOnce(answer(new Promise((resolve) => (finish = resolve)))).mockReturnValue(new Promise(vi.fn()));
   render(
     <MemoryRouter initialEntries={['/stahnout?token=t']}>
       <Stahnout />
       <Link to="/stahnout?token=u">jiný odkaz</Link>
     </MemoryRouter>,
   );
+  await act(() => Promise.resolve());
   fireEvent.click(screen.getByRole('link', { name: 'jiný odkaz' }));
   // eslint-disable-next-line @typescript-eslint/require-await -- act needs a promise to flush the answer
-  await act(async () => finish(ready(false)));
+  await act(async () => finish());
   expect(invoke).toHaveBeenCalledTimes(2);
   expect(screen.getByRole('status')).toHaveTextContent('Připravuji odkaz ke stažení…');
 });
 
 it('says nothing when all guides are ready', async () => {
-  invoke.mockResolvedValue(ready(false));
+  invoke.mockResolvedValue(ready());
   open();
   const status = screen.getByRole('status');
   expect(await screen.findByRole('button', { name: 'Stáhnout: Toskánsko' })).toBeInTheDocument();

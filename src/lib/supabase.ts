@@ -17,3 +17,8 @@ if (!supabaseUrl || !supabaseAnonKey) {
 export const supabase = createClient<Database>(supabaseUrl, supabaseAnonKey, {
   global: { fetch: createAuthTimeoutFetch(AUTH_REQUEST_TIMEOUT_MS) },
 })
+
+/** For Edge Functions that need no sign-in: the request does not wait until an expired session is refreshed. */
+export const supabaseWithoutSession = createClient<Database>(supabaseUrl, supabaseAnonKey, {
+  accessToken: () => Promise.resolve(null),
+})

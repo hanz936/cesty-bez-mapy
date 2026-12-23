@@ -12,7 +12,11 @@ export const SOME_PDF_MISSING =
  */
 export async function getFunctionErrorMessage(fnError: unknown, fallback: string): Promise<string> {
   if (!(fnError instanceof FunctionsHttpError)) return fallback;
-  const body = (await (fnError.context as Response).json().catch(() => null)) as { error?: unknown } | null;
+  // The limit of `invoke` ends with the headers of the answer.
+  const body = (await Promise.race([
+    (fnError.context as Response).json().catch(() => null),
+    new Promise((resolve) => setTimeout(resolve, FUNCTION_TIMEOUT_MS)),
+  ])) as { error?: unknown } | null | undefined;
   const text = body?.error;
   return typeof text === 'string' && text && text !== 'internal_error' ? text : fallback;
 }

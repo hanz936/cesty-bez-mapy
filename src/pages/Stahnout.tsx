@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
 import PageTitle from '../components/common/PageTitle';
 import { FUNCTION_TIMEOUT_MS, getFunctionErrorMessage, SOME_PDF_MISSING } from '../lib/functionErrors';
-import { supabase } from '../lib/supabase';
+import { supabaseWithoutSession } from '../lib/supabase';
 
 interface DownloadItem {
   product_id: string | null;
@@ -54,7 +54,7 @@ export default function Stahnout() {
     // eslint-disable-next-line @typescript-eslint/no-floating-promises -- pre-existing fire-and-forget async IIFE inside useEffect (useEffect callbacks can't be async)
     (async () => {
       try {
-        const { data, error } = (await supabase.functions.invoke('get-download-url', {
+        const { data, error } = (await supabaseWithoutSession.functions.invoke('get-download-url', {
           body: { token },
           timeout: FUNCTION_TIMEOUT_MS,
         })) as { data: DownloadInvokeData | null; error: unknown };
