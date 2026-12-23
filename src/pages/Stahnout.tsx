@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
 import PageTitle from '../components/common/PageTitle';
+import { FUNCTION_TIMEOUT_MS, getFunctionErrorMessage, SOME_PDF_MISSING } from '../lib/functionErrors';
 import { supabase } from '../lib/supabase';
 
 interface DownloadItem {
@@ -20,6 +21,7 @@ interface DownloadInvokeData {
   success?: boolean;
   asset_type?: 'product_pdf' | 'custom_itinerary_pdf';
   downloads?: DownloadItem[];
+  incomplete?: boolean;
   error?: string;
 }
 
@@ -27,12 +29,15 @@ interface DownloadReadyData {
   success: true;
   asset_type: 'product_pdf' | 'custom_itinerary_pdf';
   downloads: DownloadItem[];
+  incomplete?: boolean;
 }
 
 type DownloadState =
   | { status: 'loading'; data: null; error: null }
   | { status: 'error'; data: null; error: string }
   | { status: 'ready'; data: DownloadReadyData; error: null };
+
+const LOAD_FAILED = 'Nepodařilo se načíst odkaz ke stažení.';
 
 export default function Stahnout() {
   const [searchParams] = useSearchParams();
@@ -51,17 +56,14 @@ export default function Stahnout() {
       try {
         const { data, error } = (await supabase.functions.invoke('get-download-url', {
           body: { token },
-        })) as { data: DownloadInvokeData | null; error: { message?: string } | null };
+          timeout: FUNCTION_TIMEOUT_MS,
+        })) as { data: DownloadInvokeData | null; error: unknown };
 
+        const errorText = error ? await getFunctionErrorMessage(error, LOAD_FAILED) : null;
         if (cancelled) return;
 
-        if (error) {
-          setState({
-            status: 'error',
-            data: null,
-            // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-            error: error.message || 'Nepodařilo se načíst odkaz ke stažení.',
-          });
+        if (errorText) {
+          setState({ status: 'error', data: null, error: errorText });
           return;
         }
 
@@ -79,16 +81,8 @@ export default function Stahnout() {
         // above; TS control-flow narrowing doesn't propagate through the optional-chained
         // guard, so the already-validated shape is asserted here (no new runtime check).
         setState({ status: 'ready', data: data as DownloadReadyData, error: null });
-      } catch (err) {
-        if (!cancelled) {
-          const fnErr = err as { message?: string } | null | undefined;
-          setState({
-            status: 'error',
-            data: null,
-            // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: empty-string message must fall through to fallback (?? would change behavior)
-            error: fnErr?.message || 'Něco se pokazilo.',
-          });
-        }
+      } catch {
+        if (!cancelled) setState({ status: 'error', data: null, error: LOAD_FAILED });
       }
     })();
 
@@ -110,25 +104,37 @@ export default function Stahnout() {
       <PageTitle title="Ke stažení" noindex />
       <div className="min-h-[60vh] bg-[#f7f5f0] flex items-start justify-center px-4 py-16">
         <div className="max-w-xl w-full bg-white rounded-lg shadow-sm px-8 py-12">
-          {state.status === 'loading' && (
-            <div className="text-center">
-              <div className="inline-block animate-spin rounded-full h-10 w-10 border-b-2 border-green-800 mb-4"></div>
-              <p className="text-gray-700">Připravuji odkaz ke stažení…</p>
-            </div>
-          )}
+          {/* Oba obaly jsou na stránce vždy: čtečka ohlásí jen změnu obsahu už existující oblasti */}
+          <div role="status">
+            {state.status === 'loading' && (
+              <div className="text-center">
+                <div className="inline-block animate-spin rounded-full h-10 w-10 border-b-2 border-green-800 mb-4"></div>
+                <p className="text-gray-700">Připravuji odkaz ke stažení…</p>
+              </div>
+            )}
+            {state.status === 'ready' && <p className="sr-only">Odkaz ke stažení je připravený.</p>}
+          </div>
+
+          <div role="alert">
+            {state.status === 'error' && (
+              <div className="text-center">
+                <h1 className="text-2xl font-bold text-green-900 mb-4">Něco se pokazilo</h1>
+                <p className="text-gray-700 mb-4">{state.error}</p>
+              </div>
+            )}
+            {state.data?.incomplete && (
+              <p className="p-4 mb-8 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">{SOME_PDF_MISSING}</p>
+            )}
+          </div>
 
           {state.status === 'error' && (
-            <div className="text-center">
-              <h1 className="text-2xl font-bold text-green-900 mb-4">Něco se pokazilo</h1>
-              <p className="text-gray-700 mb-4">{state.error}</p>
-              <p className="text-gray-700">
-                Pokud problém přetrvává, napiš na{' '}
-                <a href="mailto:cestybezmapy@gmail.com" className="text-green-800 hover:text-green-900 font-medium underline">
-                  cestybezmapy@gmail.com
-                </a>{' '}
-                — spolu to vyřešíme.
-              </p>
-            </div>
+            <p className="text-gray-700 text-center">
+              Pokud problém přetrvává, napiš na{' '}
+              <a href="mailto:cestybezmapy@gmail.com" className="text-green-800 hover:text-green-900 font-medium underline">
+                cestybezmapy@gmail.com
+              </a>{' '}
+              — spolu to vyřešíme.
+            </p>
           )}
 
           {state.status === 'ready' && (
