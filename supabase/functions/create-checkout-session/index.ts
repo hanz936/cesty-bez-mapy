@@ -86,7 +86,7 @@ async function checkItineraryRequest(
   }
   if (!request) return invalid;
   if (request.order_items.length > 0 || !["new", "in_progress"].includes(request.status)) {
-    return { message: "Tahle žádost o itinerář už je zaplacená nebo uzavřená.", status: 400 };
+    return { message: "Tahle žádost o itinerář už je zaplacená nebo uzavřená. Odeber ji prosím z košíku.", status: 400 };
   }
   return null;
 }

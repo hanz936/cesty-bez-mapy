@@ -31,7 +31,7 @@ const BILLING = {
   billing_zip: "11000",
 };
 const VERIFY_AGAIN = "Žádost o itinerář se nepodařilo ověřit. Vyplň prosím dotazník znovu.";
-const ALREADY_PAID = "Tahle žádost o itinerář už je zaplacená nebo uzavřená.";
+const ALREADY_PAID = "Tahle žádost o itinerář už je zaplacená nebo uzavřená. Odeber ji prosím z košíku.";
 
 let request = { id: REQUEST, auth_user_id: USER, status: "new", order_items: [] as { id: string }[] };
 let requestLoadFails = false;
