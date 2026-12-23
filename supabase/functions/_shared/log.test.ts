@@ -36,3 +36,21 @@ Deno.test("maskEmail: vrací doménu", () => {
 Deno.test("maskEmail: malformed → unknown", () => {
   assertEquals(maskEmail("neplatny"), "unknown");
 });
+
+Deno.test("an address loses its query, which can hold a token or an e-mail", () => {
+  const orig = console.error;
+  let captured = "";
+  console.error = (s: string) => { captured = s; };
+  try {
+    // How Deno 2.1, the runtime of Supabase, words a failed request.
+    logError("lookup_failed", {
+      message: "TypeError: error sending request for url (https://db.test/rest/v1/download_tokens?select=*&token=eq.secret): client error (Connect)",
+      nested: { details: "https://db.test/a?email=eq.jana%40example.com" },
+    });
+  } finally {
+    console.error = orig;
+  }
+  const { message, nested } = JSON.parse(captured);
+  assertEquals(message, "TypeError: error sending request for url (https://db.test/rest/v1/download_tokens client error (Connect)");
+  assertEquals(nested, { details: "https://db.test/a" });
+});
