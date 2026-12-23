@@ -12,17 +12,25 @@ import { type QueryData, type SupabaseClient } from "https://esm.sh/@supabase/su
 import type { Database } from "../_shared/database.types.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
 import { jsonResponse, readJsonObject } from "../_shared/http.ts";
-import { logInfo, logWarn, logError, maskEmail } from "../_shared/log.ts";
+import { logInfo, logWarn, logError, maskEmail, queryError } from "../_shared/log.ts";
 
 const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
   apiVersion: "2026-05-27.dahlia",
+  // The default of 80 s and two repeats outlasts Supabase, which ends the request with 504 after 150 s.
+  timeout: 5000,
 });
 
 interface GetOrderRequest {
   session_id: string;
 }
 
-serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, ctx) => {
+/** The part of the serveEdge context the handler uses (serveEdge types ctx as any). */
+export interface GetOrderBySessionCtx {
+  supabaseAdmin: SupabaseClient<Database>;
+}
+
+export async function handleGetOrderBySession(req: Request, ctx: GetOrderBySessionCtx): Promise<Response> {
+  let failure = "Stav platby se teď nepodařilo ověřit. Neplať prosím znovu a zkus to za minutu.";
   try {
     const { session_id } = await readJsonObject<GetOrderRequest>(req);
 
@@ -38,8 +46,10 @@ serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, c
     try {
       session = await stripe.checkout.sessions.retrieve(session_id);
     } catch (stripeError) {
+      // Only a refused ID is the visitor's mistake; an outage or our wrong key is not.
+      if (!(stripeError instanceof Stripe.errors.StripeInvalidRequestError)) throw stripeError;
       logError("failed_to_retrieve_stripe_session", {
-        message: stripeError instanceof Error ? stripeError.message : String(stripeError),
+        message: stripeError.message,
       });
       return jsonResponse({ error: "Neplatná platební session" }, 404, {});
     }
@@ -53,6 +63,7 @@ serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, c
       );
     }
 
+    failure = "Platba proběhla v pořádku, jen objednávku se teď nepodařilo načíst. Zkus to prosím znovu za minutu.";
     const paymentIntentId = session.payment_intent as string;
     logInfo("payment_intent_resolved", { paymentIntentId });
 
@@ -72,11 +83,12 @@ serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, c
         created_at
       `)
       .eq("stripe_payment_id", paymentIntentId)
-      .single();
+      .maybeSingle();
 
-    if (orderError || !order) {
+    if (orderError) throw queryError("orders", orderError);
+    if (!order) {
       // Objednávka ještě nebyla vytvořena webhookem
-      logInfo("order_not_found_yet", { message: orderError?.message });
+      logInfo("order_not_found_yet");
       return jsonResponse(
         { status: "processing", message: "Objednávka se právě zpracovává" },
         200,
@@ -106,11 +118,11 @@ serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, c
       .from("download_tokens")
       .select("token, expires_at")
       .eq("order_id", order.id)
-      .single();
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
-    if (tokenError) {
-      logInfo("download_token_not_found", { message: tokenError.message });
-    }
+    if (tokenError) throw queryError("download_tokens", tokenError);
 
     // Načtení položek objednávky
     const orderItemsQuery = supabase
@@ -132,12 +144,10 @@ serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, c
 
     const { data: orderItems, error: itemsError } = await orderItemsQuery;
 
-    if (itemsError) {
-      logError("failed_to_load_order_items", { message: itemsError.message });
-    }
+    if (itemsError) throw queryError("order_items", itemsError);
 
     // Formátování položek pro odpověď
-    const items = ((orderItems ?? []) as OrderItemsRow[]).map((item) => ({
+    const items = (orderItems as OrderItemsRow[]).map((item) => ({
       id: item.products?.id,
       title: item.products?.title,
       duration: item.products?.duration,
@@ -169,6 +179,8 @@ serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, async (req, c
     logError("get_order_by_session_error", {
       message: error instanceof Error ? error.message : String(error),
     });
-    return jsonResponse({ error: "Nepodařilo se načíst objednávku" }, 500, {});
+    return jsonResponse({ error: failure }, 500, {});
   }
-});
+}
+
+serveEdge({ auth: "publishable", fnName: "get-order-by-session" }, handleGetOrderBySession);
