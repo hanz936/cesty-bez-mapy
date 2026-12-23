@@ -284,10 +284,10 @@ export async function handleCreateCheckoutSession(req: Request, ctx: CreateCheck
       metadata.privacy_policy_version = privacy_policy_version ?? "unknown";
     }
 
-    // Co Stripe nepřijme (metadata jen text do 500 znaků, vadný e-mail), by skončilo jako naše 500.
-    const fits = (value: unknown) => typeof value === "string" && value.length <= 500;
+    // Co Stripe nepřijme (metadata do 500 znaků, vadný e-mail), by skončilo jako naše 500. Číslo vezme, PSČ z ARES jím je.
+    const fits = (value: unknown) => ["string", "number"].includes(typeof value) && String(value).length <= 500;
     const email: unknown = customer_email ?? "";
-    if (!Object.values(metadata).every(fits) || (email !== "" && !(fits(email) && EMAIL_RE.test(email as string)))) {
+    if (!Object.values(metadata).every(fits) || (email !== "" && !(fits(email) && EMAIL_RE.test(String(email))))) {
       return jsonResponse({ error: "Některý z údajů je neplatný nebo příliš dlouhý." }, 400, {});
     }
 

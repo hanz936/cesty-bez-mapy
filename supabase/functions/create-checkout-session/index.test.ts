@@ -231,13 +231,18 @@ Deno.test("a detail Stripe cannot take as metadata is refused", async () => {
     { customer_name: { first: "Jana" } },
     { customer_name: ["Jana"] },
     { marketing_consent: true, privacy_policy_version: LONG },
-    { marketing_consent: true, privacy_policy_version: 5 },
+    { marketing_consent: true, privacy_policy_version: { version: 5 } },
     ...Object.keys(BILLING).map((field) => company(field, LONG)),
-    company("company_dic", 0),
+    company("company_dic", false),
     company("billing_city", { name: "Praha" }),
   ]) {
     await assertRefused(INVALID_DETAILS, [{ product_id: GUIDE }], { body });
   }
+});
+
+Deno.test("a postcode that is a number, as the company register sends it, reaches Stripe", async () => {
+  const { status } = await checkout([{ product_id: GUIDE }], { body: { billing: { is_company: true, ...BILLING, billing_zip: 17000 } } });
+  assertEquals([status, sessions[0]?.get("metadata[billing_zip]")], [200, "17000"]);
 });
 
 Deno.test("an e-mail Stripe cannot take is refused", async () => {
