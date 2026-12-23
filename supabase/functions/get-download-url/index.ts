@@ -13,7 +13,8 @@ import { type QueryData, type SupabaseClient } from "https://esm.sh/@supabase/su
 import type { Database } from "../_shared/database.types.ts";
 import { serveEdge } from "../_shared/serveEdge.ts";
 import { jsonResponse, readJsonObject } from "../_shared/http.ts";
-import { logInfo, logError } from "../_shared/log.ts";
+import { logInfo, logError, queryError } from "../_shared/log.ts";
+import { reportProblem } from "../_shared/sentry.ts";
 
 interface GetDownloadRequest {
   token: string;
@@ -29,12 +30,20 @@ interface GetDownloadResponse {
   success: true;
   asset_type: 'product_pdf' | 'custom_itinerary_pdf';
   downloads: DownloadItem[];
+  /** Some PDFs of the order could not be prepared now. */
+  incomplete: boolean;
   expires_in: number;
 }
 
+const FN_NAME = "get-download-url";
 const SIGNED_URL_TTL_SECONDS = 3600;
 
-serveEdge({ auth: "publishable", fnName: "get-download-url" }, async (req, ctx) => {
+/** The part of the serveEdge context the handler uses (serveEdge types ctx as any). */
+export interface GetDownloadUrlCtx {
+  supabaseAdmin: SupabaseClient<Database>;
+}
+
+export async function handleGetDownloadUrl(req: Request, ctx: GetDownloadUrlCtx): Promise<Response> {
   try {
     const { token } = await readJsonObject<GetDownloadRequest>(req);
 
@@ -52,8 +61,9 @@ serveEdge({ auth: "publishable", fnName: "get-download-url" }, async (req, ctx) 
       .eq("token", token)
       .maybeSingle();
 
-    if (tokenError || !tokenRow) {
-      logError("download_token_not_found", { message: tokenError?.message });
+    if (tokenError) throw queryError("download_tokens", tokenError);
+    if (!tokenRow) {
+      logInfo("download_token_not_found");
       return jsonResponse({ error: "Neplatný download token" }, 404, {});
     }
 
@@ -61,26 +71,23 @@ serveEdge({ auth: "publishable", fnName: "get-download-url" }, async (req, ctx) 
       return jsonResponse({ error: "Platnost odkazu ke stažení vypršela" }, 410, {});
     }
 
+    // DB CHECK constraint download_tokens_one_target guarantees the ID that belongs to the
+    // asset_type, so the last branch is unreachable in practice.
     let response: GetDownloadResponse;
-
-    // DB CHECK constraint download_tokens_one_target guarantees order_id is
-    // set iff asset_type='product_pdf' (and likewise for custom_itinerary_request_id) —
-    // these null guards only narrow the column type for TS, they are unreachable in practice.
-    if (tokenRow.asset_type === 'product_pdf') {
-      if (!tokenRow.order_id) {
-        return jsonResponse({ error: "Unknown asset_type" }, 500, {});
-      }
+    if (tokenRow.asset_type === 'product_pdf' && tokenRow.order_id) {
       response = await buildProductDownloads(supabase, tokenRow.order_id);
-    } else if (tokenRow.asset_type === 'custom_itinerary_pdf') {
-      if (!tokenRow.custom_itinerary_request_id) {
-        return jsonResponse({ error: "Unknown asset_type" }, 500, {});
-      }
+    } else if (tokenRow.asset_type === 'custom_itinerary_pdf' && tokenRow.custom_itinerary_request_id) {
       response = await buildCustomItineraryDownload(supabase, tokenRow.custom_itinerary_request_id);
     } else {
-      return jsonResponse({ error: "Unknown asset_type" }, 500, {});
+      throw new Error(`unknown asset_type ${tokenRow.asset_type}`);
     }
 
     if (response.downloads.length === 0) {
+      // A token is created only for something with a PDF, so the PDF was taken away later.
+      await reportProblem("download_without_pdf", {
+        fn: FN_NAME,
+        target_id: tokenRow.order_id ?? tokenRow.custom_itinerary_request_id ?? "",
+      });
       return jsonResponse({ error: "Žádné PDF soubory nejsou dostupné ke stažení" }, 404, {});
     }
 
@@ -95,9 +102,11 @@ serveEdge({ auth: "publishable", fnName: "get-download-url" }, async (req, ctx) 
 
   } catch (error) {
     logError("get_download_url_error", { message: error instanceof Error ? error.message : String(error) });
-    return jsonResponse({ error: "Nepodařilo se vygenerovat odkaz ke stažení" }, 500, {});
+    return jsonResponse({ error: "PDF se teď nepodařilo připravit. Zkus to prosím za chvíli znovu." }, 500, {});
   }
-});
+}
+
+serveEdge({ auth: "publishable", fnName: "get-download-url" }, handleGetDownloadUrl);
 
 const productDownloadsQuery = (supabase: SupabaseClient<Database>, orderId: string) =>
   supabase
@@ -120,12 +129,10 @@ async function buildProductDownloads(
 ): Promise<GetDownloadResponse> {
   const { data: orderItems, error } = await productDownloadsQuery(supabase, orderId);
 
-  if (error || !orderItems) {
-    logError("order_items_not_found", { message: error?.message });
-    return { success: true, asset_type: 'product_pdf', downloads: [], expires_in: SIGNED_URL_TTL_SECONDS };
-  }
+  if (error) throw queryError("order_items", error);
 
   const downloads: DownloadItem[] = [];
+  const unsigned: string[] = [];
   for (const item of orderItems as ProductDownloadsRow[]) {
     const product = item.products;
     if (!product?.pdf_url) continue;
@@ -136,6 +143,7 @@ async function buildProductDownloads(
 
     if (signError || !signed) {
       logError("failed_to_sign_url", { productTitle: product.title, message: signError?.message });
+      unsigned.push(product.id);
       continue;
     }
 
@@ -146,7 +154,10 @@ async function buildProductDownloads(
     });
   }
 
-  return { success: true, asset_type: 'product_pdf', downloads, expires_in: SIGNED_URL_TTL_SECONDS };
+  // Together, so that an unreachable Sentry holds the customer for one timeout only.
+  await Promise.all(unsigned.map((id) => reportProblem("pdf_not_signed", { fn: FN_NAME, product_id: id })));
+  if (unsigned.length > 0 && downloads.length === 0) throw new Error("no PDF of the order could be signed");
+  return { success: true, asset_type: 'product_pdf', downloads, incomplete: unsigned.length > 0, expires_in: SIGNED_URL_TTL_SECONDS };
 }
 
 async function buildCustomItineraryDownload(
@@ -157,11 +168,11 @@ async function buildCustomItineraryDownload(
     .from("custom_itinerary_requests")
     .select("id, final_pdf_url, form_data")
     .eq("id", requestId)
-    .single();
+    .maybeSingle();
 
-  if (error || !request?.final_pdf_url) {
-    logError("custom_request_not_found_or_no_pdf", { message: error?.message });
-    return { success: true, asset_type: 'custom_itinerary_pdf', downloads: [], expires_in: SIGNED_URL_TTL_SECONDS };
+  if (error) throw queryError("custom_itinerary_requests", error);
+  if (!request?.final_pdf_url) {
+    return { success: true, asset_type: 'custom_itinerary_pdf', downloads: [], incomplete: false, expires_in: SIGNED_URL_TTL_SECONDS };
   }
 
   const { data: signed, error: signError } = await supabase.storage
@@ -169,8 +180,8 @@ async function buildCustomItineraryDownload(
     .createSignedUrl(request.final_pdf_url, SIGNED_URL_TTL_SECONDS);
 
   if (signError || !signed) {
-    logError("failed_to_sign_url_custom_itinerary", { requestId, message: signError?.message });
-    return { success: true, asset_type: 'custom_itinerary_pdf', downloads: [], expires_in: SIGNED_URL_TTL_SECONDS };
+    await reportProblem("pdf_not_signed", { fn: FN_NAME, request_id: requestId });
+    throw signError ?? new Error("no signed URL");
   }
 
   const formData = request.form_data as { specific_destination?: string } | null;
@@ -184,6 +195,7 @@ async function buildCustomItineraryDownload(
       product_title: destination,
       download_url: signed.signedUrl,
     }],
+    incomplete: false,
     expires_in: SIGNED_URL_TTL_SECONDS,
   };
 }
