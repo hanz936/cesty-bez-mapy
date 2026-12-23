@@ -157,7 +157,8 @@ export class EmailSuppressedError extends Error {
     public readonly email: string,
     public readonly reason: string,
   ) {
-    super(`Email suppressed: ${email} (${reason})`);
+    // The message goes into the log, so the address stays only in `email`.
+    super(`Email suppressed (${reason})`);
     this.name = 'EmailSuppressedError';
   }
 }
