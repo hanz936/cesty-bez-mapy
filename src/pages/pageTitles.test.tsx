@@ -144,7 +144,7 @@ describe('stránky bez SeoTags mají vlastní titulek', () => {
   it('potvrzení objednávky (chybová větev): stejný titulek, noindex', async () => {
     renderAt('/potvrzeni', <OrderConfirmation />);
 
-    expect(await screen.findByText('Chybí identifikátor platby. Zkontrolujte URL.')).toBeInTheDocument();
+    expect(await screen.findByText('Chybí identifikátor platby. Zkontroluj adresu stránky.')).toBeInTheDocument();
     expect(titles()).toEqual(['Potvrzení objednávky | Cesty bez mapy']);
     expect(robots()).toBe('noindex');
   });

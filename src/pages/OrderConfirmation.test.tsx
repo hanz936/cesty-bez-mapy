@@ -88,11 +88,14 @@ it.each([
 
   const retry = screen.getByRole('button', { name: 'Zkusit znovu' });
   expect(alert).not.toContainElement(retry);
+  retry.focus();
   fireEvent.click(retry);
   expect(alert).toBeEmptyDOMElement();
   await wait(20000);
   expect(orderIsShown()).toBe(true);
   expect(status).toHaveTextContent('Objednávka je připravená.');
+  // The button is gone; without a new place the focus would fall to the start of the page.
+  expect(status).toHaveFocus();
   expect(clearCart).toHaveBeenCalledTimes(1);
   expect(trackEvent.mock.calls).toEqual([['purchase', { revenue: 200, currency: 'CZK', items: 2 }]]);
 });
@@ -116,19 +119,23 @@ it('counts only failures in a row', async () => {
   expect(orderIsShown()).toBe(true);
 });
 
-it('shows a refusal at once', async () => {
-  answers(() => refused(404, 'Neplatná platební session'));
+it.each([
+  ['a refusal', () => refused(404, 'Neplatná platební session'), 'Neplatná platební session'],
+  ['an unpaid payment', () => ({ data: { status: 'pending' }, error: null }), 'Platba ještě nebyla dokončena. Zkus to prosím za chvíli znovu.'],
+])('shows %s at once and keeps the cart', async (_case, answer, text) => {
+  answers(answer);
   render(page);
   await wait(20000);
-  expect(screen.getByRole('alert')).toHaveTextContent('Neplatná platební session');
+  expect(screen.getByRole('alert')).toHaveTextContent(text);
   expect(invoke).toHaveBeenCalledTimes(1);
+  expect(clearCart).not.toHaveBeenCalled();
 });
 
 it('starts again after the waiting ran out', async () => {
   answers(processing);
   render(page);
   await wait(60000);
-  expect(screen.getByRole('alert')).toHaveTextContent('Zpracování objednávky trvá déle než obvykle.');
+  expect(screen.getByRole('alert')).toHaveTextContent('Platba proběhla v pořádku, jen její zpracování trvá déle než obvykle. Neplať prosím znovu.');
   expect(invoke).toHaveBeenCalledTimes(30);
   fireEvent.click(screen.getByRole('button', { name: 'Zkusit znovu' }));
   await wait(60000);
@@ -136,15 +143,43 @@ it('starts again after the waiting ran out', async () => {
 });
 
 it.each([
-  ['during a request', 100],
-  ['between two requests', 700],
-])('stops asking when the page is left %s', async (_case, ms) => {
-  invoke.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(processing()), 500)));
+  ['during a request', 100, processing],
+  ['during a request that fails', 100, offline],
+  ['between two requests', 700, processing],
+])('stops asking when the page is left %s', async (_case, ms, answer) => {
+  invoke.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(answer()), 500)));
   const { unmount } = render(page);
   await wait(ms);
   unmount();
   await wait(20000);
   expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['the order', completed, 1],
+  ['only the news that it is being processed', processing, 0],
+])('empties the cart of a paid order also when the page is left before %s comes', async (_case, answer, purchases) => {
+  invoke.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(answer()), 500)));
+  const { unmount } = render(page);
+  await wait(100);
+  unmount();
+  await wait(20000);
+  expect(clearCart).toHaveBeenCalledTimes(1);
+  expect(trackEvent).toHaveBeenCalledTimes(purchases);
+});
+
+it('does not show the order of a payment that has changed', async () => {
+  answers(() => new Promise((resolve) => setTimeout(() => resolve(completed()), 500)), processing);
+  render(
+    <MemoryRouter initialEntries={['/potvrzeni?session_id=cs_test_1']}>
+      <OrderConfirmation />
+      <Link to="/potvrzeni?session_id=cs_test_2">jiná platba</Link>
+    </MemoryRouter>,
+  );
+  await wait(100);
+  fireEvent.click(screen.getByRole('link', { name: 'jiná platba' }));
+  await wait(3000);
+  expect(orderIsShown()).toBe(false);
 });
 
 it('ignores the text of a refusal that arrives after the payment changed', async () => {
@@ -198,13 +233,24 @@ it.each([
   expect(scrollIntoView).toHaveBeenCalledTimes(2);
 });
 
-it('offers no download without a token', async () => {
+it.each([
+  ['an order with a PDF but without a token', true, 'Průvodce odsud stáhnout nejde. Zkus odkaz z potvrzovacího e-mailu (platí 7 dní od nákupu), nebo napiš na cestybezmapy@gmail.com.'],
+  ['an order without a PDF', false, 'Tvá objednávka neobsahuje žádné PDF soubory ke stažení.'],
+])('offers no download for %s and says why', async (_case, has_pdf, text) => {
   const { data, error } = completed();
-  answers(() => ({ data: { ...data, download_token: null }, error }));
+  answers(() => ({ data: { ...data, order: { ...data.order, items: [{ ...guide('a'), has_pdf }] }, download_token: null }, error }));
   render(page);
   await wait(0);
-  expect(orderIsShown()).toBe(true);
+  expect(screen.getByText(text)).toBeInTheDocument();
   expect(screen.queryAllByRole('button').map((button) => button.textContent)).toEqual(['Prozkoumat další průvodce']);
+});
+
+it('every button has a name', async () => {
+  answers(completed);
+  render(page);
+  await wait(0);
+  expect(screen.getByRole('button', { name: 'Stáhnout Průvodce a' })).toBeInTheDocument();
+  for (const button of screen.getAllByRole('button')) expect(button).toHaveAccessibleName();
 });
 
 it('a guide that is ready opens without a note', async () => {

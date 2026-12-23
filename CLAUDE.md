@@ -98,7 +98,7 @@ VITE_DEBUG=true
 
 - [App.jsx](src/App.jsx) - Routy, ErrorBoundary, CartProvider
 - [CartContext.jsx](src/contexts/CartContext.jsx) - Stav košíku s localStorage persistencí
-- [supabase.ts](src/lib/supabase.ts) - Supabase klient
+- [supabase.ts](src/lib/supabase.ts) - Supabase klient; `supabaseWithoutSession` pro Edge Functions, které nepotřebují přihlášení (nečeká na obnovu vypršelé relace)
 - [authRequestTimeout.ts](src/lib/authRequestTimeout.ts) - limit 15 s pro požadavky na `/auth/v1/` (v `supabase.ts` předaný jako `global.fetch`); bez něj by visící anonymní přihlášení nechalo checkout a formulář na míru čekat donekonečna
 - [ensureUserId.ts](src/lib/ensureUserId.ts) - najde session zákazníka, bez ní ho anonymně přihlásí (checkout i formulář na míru); po výpadku sítě session nenahradí novou
 - [functionErrors.ts](src/lib/functionErrors.ts) - český text z chybové odpovědi Edge Function (stránka Ke stažení, potvrzení objednávky); anglickou zprávu ze supabase-js zákazník neuvidí

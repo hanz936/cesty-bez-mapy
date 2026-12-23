@@ -122,7 +122,7 @@ OrderItem.displayName = 'OrderItem';
 const LoadingState = () => (
   <div className="text-center px-4">
     <div className="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-green-700 mb-4"></div>
-    <h2 className="text-xl font-bold text-black mb-2">Ověřujeme platbu...</h2>
+    <h1 className="text-xl font-bold text-black mb-2">Ověřujeme platbu...</h1>
     <p className="text-gray-600">Trvá to jen chvilku.</p>
   </div>
 );
@@ -134,7 +134,7 @@ const ErrorState = ({ message }: { message: string | null }) => (
         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
       </svg>
     </div>
-    <h2 className="text-xl font-bold text-black mb-2">Něco se pokazilo</h2>
+    <h1 className="text-xl font-bold text-black mb-2">Něco se pokazilo</h1>
     <p className="text-gray-600 mb-6">{message}</p>
   </div>
 );
@@ -165,6 +165,7 @@ const OrderConfirmation = React.memo(() => {
   const pollingRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cartClearedRef = useRef(false);
   const purchaseTrackedRef = useRef(false);
+  const statusRef = useRef<HTMLDivElement>(null);
   const downloadErrorRef = useRef<HTMLDivElement>(null);
 
   const sessionId = searchParams.get('session_id');
@@ -176,9 +177,9 @@ const OrderConfirmation = React.memo(() => {
         body: { session_id: sessionId },
         timeout: FUNCTION_TIMEOUT_MS,
       })) as { data: GetOrderBySessionResponse; error: unknown };
-      if (run.cancelled) return true;
 
       if (fnError) {
+        if (run.cancelled) return true;
         // Bez odpovědi (výpadek spojení) platí totéž co pro 5xx: zkusit znovu.
         const status = fnError instanceof FunctionsHttpError ? (fnError.context as Response).status : 500;
         if (status >= 500 && ++run.failures < MAX_FAILURES) return false;
@@ -190,8 +191,15 @@ const OrderConfirmation = React.memo(() => {
       }
       run.failures = 0;
 
+      // Obojí znamená zaplaceno, takže se košík vyprázdní (jen jednou), i když zákazník mezitím odešel
+      if ((data.status === 'processing' || data.status === 'completed') && !cartClearedRef.current) {
+        clearCart();
+        cartClearedRef.current = true;
+      }
+      if (run.cancelled && data.status !== 'completed') return true;
+
       if (data.status === 'pending') {
-        setError('Platba ještě nebyla dokončena. Zkuste obnovit stránku.');
+        setError('Platba ještě nebyla dokončena. Zkus to prosím za chvíli znovu.');
         setLoading(false);
         return true;
       }
@@ -202,9 +210,11 @@ const OrderConfirmation = React.memo(() => {
       }
 
       if (data.status === 'completed' && data.order) {
-        setOrder(data.order);
-        setDownloadToken(data.download_token);
-        setLoading(false);
+        if (!run.cancelled) {
+          setOrder(data.order);
+          setDownloadToken(data.download_token);
+          setLoading(false);
+        }
 
         // Track purchase once per Stripe checkout session — survives polling re-entry
         // (ref) AND a page refresh (sessionStorage keyed by session_id), so a reload of
@@ -232,12 +242,6 @@ const OrderConfirmation = React.memo(() => {
           }
         }
 
-        // Vyprázdnit košík (jen jednou)
-        if (!cartClearedRef.current) {
-          clearCart();
-          cartClearedRef.current = true;
-        }
-
         return true;
       }
 
@@ -253,7 +257,7 @@ const OrderConfirmation = React.memo(() => {
   // Polling pro čekání na webhook
   useEffect(() => {
     if (!sessionId) {
-      setError('Chybí identifikátor platby. Zkontrolujte URL.');
+      setError('Chybí identifikátor platby. Zkontroluj adresu stránky.');
       setLoading(false);
       return;
     }
@@ -270,7 +274,7 @@ const OrderConfirmation = React.memo(() => {
       if (attempts < maxAttempts) {
         pollingRef.current = setTimeout(poll, 1000);
       } else {
-        setError('Zpracování objednávky trvá déle než obvykle. Kontaktujte nás prosím.');
+        setError('Platba proběhla v pořádku, jen její zpracování trvá déle než obvykle. Neplať prosím znovu. Zkus to za chvíli, a když to nepomůže, napiš na cestybezmapy@gmail.com.');
         setLoading(false);
       }
     };
@@ -299,11 +303,6 @@ const OrderConfirmation = React.memo(() => {
 
   // Stažení PDF
   const handleDownload = useCallback(async (productId: string | undefined) => {
-    if (!downloadToken) {
-      setDownloadError('Download token není dostupný');
-      return;
-    }
-
     setIsDownloading(true);
     setDownloadError(null);
 
@@ -334,11 +333,6 @@ const OrderConfirmation = React.memo(() => {
 
   // Stažení všech PDF
   const handleDownloadAll = useCallback(async () => {
-    if (!downloadToken) {
-      setDownloadError('Download token není dostupný');
-      return;
-    }
-
     setIsDownloading(true);
     setDownloadError(null);
 
@@ -374,6 +368,8 @@ const OrderConfirmation = React.memo(() => {
   }, [navigate]);
 
   const handleRetry = useCallback(() => {
+    // Tlačítko zmizí, zaměření by jinak spadlo na začátek stránky
+    statusRef.current?.focus();
     setError(null);
     setLoading(true);
     setAttempt(n => n + 1);
@@ -385,7 +381,7 @@ const OrderConfirmation = React.memo(() => {
         <PageTitle title="Potvrzení objednávky" noindex />
         <div className="min-h-screen bg-white flex flex-col items-center justify-center">
           {/* Oba obaly jsou na stránce vždy: čtečka ohlásí jen změnu obsahu už existující oblasti */}
-          <div role="status">{loading && <LoadingState />}</div>
+          <div role="status" ref={statusRef} tabIndex={-1} className="outline-hidden">{loading && <LoadingState />}</div>
           <div role="alert">{!loading && <ErrorState message={error} />}</div>
           {!loading && (
             <Button onClick={handleRetry} variant="green" size="md">
@@ -410,16 +406,14 @@ const OrderConfirmation = React.memo(() => {
         year: 'numeric'
       });
 
-  // Počet PDF ke stažení; bez tokenu (PDF přibylo až po nákupu) není co nabídnout
-  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- '||' intentional: a missing token must fall through to 0
-  const pdfCount = (downloadToken && order?.items?.filter(item => item.has_pdf).length) || 0;
+  const pdfCount = order?.items?.filter(item => item.has_pdf).length ?? 0;
 
   return (
     <Layout>
       <PageTitle title="Potvrzení objednávky" noindex />
       <div className="min-h-screen bg-white">
         {/* Tentýž prvek jako při čekání (první v obalu), takže čtečka změnu ohlásí */}
-        <div role="status"><p className="sr-only">Objednávka je připravená.</p></div>
+        <div role="status" ref={statusRef} tabIndex={-1} className="outline-hidden"><p className="sr-only">Objednávka je připravená.</p></div>
         {/* Hero Success Section */}
         <section className="py-12 lg:py-20 px-4 sm:px-6 lg:px-8">
           <div className="max-w-4xl mx-auto text-center">
@@ -504,7 +498,7 @@ const OrderConfirmation = React.memo(() => {
                   Tvé průvodce
                 </h2>
 
-                {pdfCount > 0 ? (
+                {pdfCount > 0 && downloadToken ? (
                   <>
                     <div className="flex items-center gap-3 p-4 mb-6 bg-green-50 border border-green-200 rounded-lg">
                       <svg className="w-6 h-6 text-green-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -530,6 +524,7 @@ const OrderConfirmation = React.memo(() => {
                             // eslint-disable-next-line @typescript-eslint/no-misused-promises -- pre-existing inline arrow returning a fire-and-forget async handleDownload() call into a void-typed onClick slot
                             onClick={() => handleDownload(item.id)}
                             disabled={isDownloading}
+                            aria-label={`Stáhnout ${item.title}`}
                             className="text-green-700 hover:text-green-800 disabled:opacity-50"
                           >
                             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -542,7 +537,10 @@ const OrderConfirmation = React.memo(() => {
                   </>
                 ) : (
                   <p className="text-gray-600">
-                    Tvá objednávka neobsahuje žádné PDF soubory ke stažení.
+                    {/* Token chybí, když PDF přibylo až po nákupu nebo když už byl po vypršení smazaný */}
+                    {pdfCount > 0
+                      ? 'Průvodce odsud stáhnout nejde. Zkus odkaz z potvrzovacího e-mailu (platí 7 dní od nákupu), nebo napiš na cestybezmapy@gmail.com.'
+                      : 'Tvá objednávka neobsahuje žádné PDF soubory ke stažení.'}
                   </p>
                 )}
 
