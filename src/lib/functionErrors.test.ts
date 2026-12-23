@@ -1,6 +1,6 @@
 import { FunctionsFetchError, FunctionsHttpError } from '@supabase/supabase-js';
-import { expect, it } from 'vitest';
-import { getFunctionErrorMessage } from './functionErrors';
+import { expect, it, vi } from 'vitest';
+import { FUNCTION_TIMEOUT_MS, getFunctionErrorMessage } from './functionErrors';
 
 const answered = (body: string) => new FunctionsHttpError(new Response(body, { status: 500 }));
 
@@ -13,4 +13,12 @@ it.each([
   ['no connection', new FunctionsFetchError(new TypeError('Failed to fetch')), 'Náhradní text'],
 ])('%s', async (_case, error, text) => {
   expect(await getFunctionErrorMessage(error, 'Náhradní text')).toBe(text);
+});
+
+it('does not wait for ever for the text of an answer', async () => {
+  vi.useFakeTimers();
+  const message = getFunctionErrorMessage(new FunctionsHttpError(new Response(new ReadableStream(), { status: 500 })), 'Náhradní text');
+  await vi.advanceTimersByTimeAsync(FUNCTION_TIMEOUT_MS);
+  expect(await message).toBe('Náhradní text');
+  vi.useRealTimers();
 });

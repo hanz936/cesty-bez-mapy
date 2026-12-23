@@ -43,6 +43,7 @@ vi.mock('../lib/supabase', () => {
         signInAnonymously: () => pending,
       },
     },
+    supabaseWithoutSession: { functions: { invoke: () => pending } },
   };
 });
 vi.mock('../lib/reviews', () => ({
