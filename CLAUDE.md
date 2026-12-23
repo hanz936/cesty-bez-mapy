@@ -128,7 +128,7 @@ VITE_DEBUG=true
 
 Veřejné formuláře a anonymní auth jsou chráněné Cloudflare Turnstile (managed mode).
 
-- Reusable komponenta: [`src/components/ui/TurnstileField.jsx`](src/components/ui/TurnstileField.jsx)
+- Reusable komponenta: [`src/components/ui/TurnstileField.tsx`](src/components/ui/TurnstileField.tsx)
 - Site key env: `VITE_TURNSTILE_SITE_KEY` (veřejný, v bundle)
 - Secret key env (Edge Function): `TURNSTILE_SECRET_KEY` (Supabase secrets)
 - Edge Function: [`supabase/functions/submit-contact-form/index.ts`](supabase/functions/submit-contact-form/index.ts) (verify_jwt=false, public endpoint)
