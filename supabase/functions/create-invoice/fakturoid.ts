@@ -22,6 +22,9 @@ type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const RETRY_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 
+/** Fakturoid požadavek odmítl, opakovat ho nemá smysl. */
+class RejectedError extends Error {}
+
 interface CachedToken {
   token: string;
   expiresAt: Date;
@@ -94,9 +97,14 @@ export class FakturoidClient {
     return data.access_token;
   }
 
-  async #request<T>(path: string, init: RequestInit, expectJson = true): Promise<T> {
+  async #request<T>(
+    path: string,
+    init: RequestInit,
+    expectJson = true,
+    maxAttempts = this.#maxRetries,
+  ): Promise<T> {
     let lastError: unknown = null;
-    for (let attempt = 1; attempt <= this.#maxRetries; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const token = await this.getToken();
       const res = await this.#fetch(`https://app.fakturoid.cz/api/v3/accounts/${this.#cfg.slug}${path}`, {
         ...init,
@@ -113,48 +121,56 @@ export class FakturoidClient {
       }
       if (res.status === 401) {
         await this.getToken(true);
-        if (attempt === this.#maxRetries) {
+        if (attempt === maxAttempts) {
           throw new Error(`Fakturoid 401 after token refresh: ${path}`);
         }
         continue;
       }
       const body = await res.text();
-      if (RETRY_STATUSES.has(res.status) && attempt < this.#maxRetries) {
-        lastError = new Error(`Fakturoid ${res.status}: ${body}`);
-        await new Promise((r) => setTimeout(r, this.#baseDelayMs * Math.pow(4, attempt - 1)));
-        continue;
-      }
-      throw new Error(`Fakturoid ${res.status}: ${body}`);
+      if (!RETRY_STATUSES.has(res.status)) throw new RejectedError(`Fakturoid ${res.status}: ${body}`);
+      lastError = new Error(`Fakturoid ${res.status}: ${body}`);
+      if (attempt < maxAttempts) await this.#backoff(attempt);
     }
     throw lastError ?? new Error("Fakturoid request failed without specific error");
   }
 
-  async createSubject(payload: FakturoidSubjectPayload): Promise<FakturoidSubjectResponse> {
-    return await this.#request<FakturoidSubjectResponse>("/subjects.json", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+  #backoff(attempt: number): Promise<void> {
+    return new Promise((r) => setTimeout(r, this.#baseDelayMs * Math.pow(4, attempt - 1)));
   }
 
-  async findOrCreateSubject(payload: FakturoidSubjectPayload): Promise<FakturoidSubjectResponse> {
-    if (payload.custom_id) {
-      // Try to find existing subject by custom_id (= customer email).
-      const existing = await this.#request<FakturoidSubjectResponse[]>(
-        `/subjects.json?custom_id=${encodeURIComponent(payload.custom_id)}`,
+  // Fakturoid nemá klíč idempotence a po ztracené odpovědi nepoznáme, jestli záznam vznikl.
+  // POST se proto nikdy neopakuje sám, před každým pokusem se záznam hledá podle custom_id.
+  async #findOrCreate<T extends { custom_id: string | null; status?: string }>(
+    resource: "subjects" | "invoices",
+    customId: string,
+    body: unknown,
+  ): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      const found = await this.#request<T[]>(
+        `/${resource}.json?custom_id=${encodeURIComponent(customId)}`,
         { method: "GET" },
       );
-      if (Array.isArray(existing) && existing.length > 0) {
-        return existing[0];
+      const existing = found.find((r) => r.custom_id === customId && r.status !== "cancelled");
+      if (existing) return existing;
+      try {
+        return await this.#request<T>(`/${resource}.json`, { method: "POST", body: JSON.stringify(body) }, true, 1);
+      } catch (e) {
+        if (e instanceof RejectedError || attempt === this.#maxRetries) throw e;
+        await this.#backoff(attempt);
       }
     }
-    return await this.createSubject(payload);
   }
 
-  async createInvoice(payload: FakturoidInvoicePayload): Promise<FakturoidInvoiceResponse> {
-    return await this.#request<FakturoidInvoiceResponse>("/invoices.json", {
-      method: "POST",
-      body: JSON.stringify({ invoice: payload }),
-    });
+  findOrCreateSubject(payload: FakturoidSubjectPayload): Promise<FakturoidSubjectResponse> {
+    return this.#findOrCreate("subjects", payload.custom_id, payload);
+  }
+
+  findOrCreateInvoice(payload: FakturoidInvoicePayload): Promise<FakturoidInvoiceResponse> {
+    return this.#findOrCreate("invoices", payload.custom_id, { invoice: payload });
+  }
+
+  getInvoice(invoiceId: string): Promise<FakturoidInvoiceResponse> {
+    return this.#request(`/invoices/${invoiceId}.json`, { method: "GET" });
   }
 
   async recordPayment(invoiceId: number, paidOn: string): Promise<void> {
@@ -162,7 +178,7 @@ export class FakturoidClient {
       `/invoices/${invoiceId}/payments.json`,
       {
         method: "POST",
-        body: JSON.stringify({ paid_on: paidOn, mark_document_as_paid: true }),
+        body: JSON.stringify({ paid_on: paidOn, mark_document_as_paid: true, send_thank_you_email: false }),
       },
       false,
     );

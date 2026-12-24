@@ -11,13 +11,14 @@ export interface FakturoidSubjectPayload {
   city?: string;
   zip?: string;
   country: string;           // "CZ"
-  custom_id?: string;        // stable identifier for dedup lookup (= customer email)
+  custom_id: string;         // stable identifier for dedup lookup (= customer email)
 }
 
 export interface FakturoidSubjectResponse {
   id: number;
+  custom_id: string | null;
   name: string;
-  // other fields exist but we only need id
+  // other fields exist but we only need these
 }
 
 export interface FakturoidLine {
@@ -27,7 +28,18 @@ export interface FakturoidLine {
   vat_rate: number;
 }
 
-export interface FakturoidInvoicePayload {
+/** Customer details stored on the document itself, independent of the contact. */
+export interface FakturoidClientFields {
+  client_name: string | null;
+  client_street: string | null;
+  client_city: string | null;
+  client_zip: string | null;
+  client_country: string | null;
+  client_registration_no: string | null;  // IČO
+  client_vat_no: string | null;           // DIČ
+}
+
+export interface FakturoidInvoicePayload extends Partial<FakturoidClientFields> {
   subject_id: number;
   lines: FakturoidLine[];
   currency: string;
@@ -38,17 +50,18 @@ export interface FakturoidInvoicePayload {
   due_on: string;
   due?: number;                // days; 0 = due on issue date (Stripe-paid)
   note?: string;
-  custom_id?: string;
+  custom_id: string;           // our only protection against issuing a document twice
   hide_bank_account?: boolean;
+  eet?: boolean;
 }
 
-export interface FakturoidInvoiceResponse {
+export interface FakturoidInvoiceResponse extends FakturoidClientFields {
   id: number;
+  custom_id: string | null;
   number: string;
+  status: string;              // open, sent, overdue, paid, cancelled, uncollectible
+  subject_id: number;
   public_html_url: string;
-  pdf_url: string;
-  state: string;
-  total: string;
 }
 
 export interface FakturoidToken {
@@ -84,6 +97,7 @@ export interface OrderRow {
   invoice_sent: boolean;
   invoice_sent_at: string | null;
   invoice_error: string | null;
+  updated_at: string;
   is_company: boolean;
   company_name: string | null;
   company_ico: string | null;

@@ -1,7 +1,7 @@
 // mapping.test.ts
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { mapOrderToInvoice, mapOrderToStornoInvoice, mapOrderToSubject } from "./mapping.ts";
-import type { OrderRow, OrderItemRow } from "./types.ts";
+import type { FakturoidInvoiceResponse, OrderRow, OrderItemRow } from "./types.ts";
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SUBJECT_ID = 12345;
@@ -22,6 +22,7 @@ function baseOrder(overrides: Partial<OrderRow> = {}): OrderRow {
     invoice_sent: false,
     invoice_sent_at: null,
     invoice_error: null,
+    updated_at: "2026-05-16T10:00:00+00:00",
     is_company: false,
     company_name: null,
     company_ico: null,
@@ -122,31 +123,62 @@ Deno.test("mapOrderToInvoice — hide_bank_account=true (Stripe-paid, bank not n
   assertEquals(payload.hide_bank_account, true);
 });
 
-Deno.test("mapOrderToStornoInvoice — every line quantity is negated", () => {
+const ORIGINAL: FakturoidInvoiceResponse = {
+  id: 42,
+  number: "2026-0042",
+  custom_id: "ord-1",
+  status: "paid",
+  public_html_url: "https://app.fakturoid.cz/test/p/42",
+  subject_id: SUBJECT_ID,
+  client_name: "Acme s.r.o.",
+  client_street: "Václavské nám. 1",
+  client_city: "Praha",
+  client_zip: "11000",
+  client_country: "CZ",
+  client_registration_no: "27082440",
+  client_vat_no: null,
+};
+
+Deno.test("mapOrderToStornoInvoice — prices are negative, quantities stay positive", () => {
   const items: OrderItemRow[] = [
     { product_id: "p-1", product_title: "PDF guide", quantity: 1, price_at_purchase: "499", vat_rate_at_purchase: "0" },
-    { product_id: "p-2", product_title: "E-book",    quantity: 3, price_at_purchase: "199", vat_rate_at_purchase: "0" },
+    { product_id: "p-2", product_title: "E-book",    quantity: 3, price_at_purchase: "199.50", vat_rate_at_purchase: "0" },
   ];
-  const payload = mapOrderToStornoInvoice(baseOrder(), items, SUBJECT_ID, "2026-0042");
-  assertEquals(payload.lines.length, 2);
-  assertEquals(payload.lines[0].quantity, -1);
-  assertEquals(payload.lines[1].quantity, -3);
-  assertEquals(payload.lines[0].vat_rate, 0);
+  assertEquals(mapOrderToStornoInvoice(baseOrder(), items, ORIGINAL).lines, [
+    { name: "PDF guide", quantity: 1, unit_price: "-499", vat_rate: 0 },
+    { name: "E-book", quantity: 3, unit_price: "-199.5", vat_rate: 0 },
+  ]);
+});
+
+Deno.test("mapOrderToStornoInvoice — the customer is copied from the original invoice", () => {
+  const payload = mapOrderToStornoInvoice(baseOrder(), baseItems(), ORIGINAL);
+  assertEquals(payload.subject_id, SUBJECT_ID);
+  assertEquals(payload.client_name, "Acme s.r.o.");
+  assertEquals(payload.client_street, "Václavské nám. 1");
+  assertEquals(payload.client_city, "Praha");
+  assertEquals(payload.client_zip, "11000");
+  assertEquals(payload.client_country, "CZ");
+  assertEquals(payload.client_registration_no, "27082440");
+  assertEquals(payload.client_vat_no, null);
 });
 
 Deno.test("mapOrderToStornoInvoice — note references original invoice and Stripe refund", () => {
-  const payload = mapOrderToStornoInvoice(baseOrder(), baseItems(), SUBJECT_ID, "2026-0042");
+  const payload = mapOrderToStornoInvoice(baseOrder(), baseItems(), ORIGINAL);
   assertEquals(
     payload.note,
     "Storno faktury 2026-0042 z důvodu vrácení peněz. Stripe refund: pi_123",
   );
   assertEquals(payload.custom_id, "ord-1-storno");
-  assertEquals(payload.subject_id, SUBJECT_ID);
   assertEquals(payload.taxable_fulfillment_due, undefined);
 });
 
 Deno.test("mapOrderToStornoInvoice — due=0 and hide_bank_account=true", () => {
-  const payload = mapOrderToStornoInvoice(baseOrder(), baseItems(), SUBJECT_ID, "2026-0042");
+  const payload = mapOrderToStornoInvoice(baseOrder(), baseItems(), ORIGINAL);
   assertEquals(payload.due, 0);
   assertEquals(payload.hide_bank_account, true);
+});
+
+Deno.test("invoice and storno stay out of EET (online payments are not recorded)", () => {
+  assertEquals(mapOrderToInvoice(baseOrder(), baseItems(), SUBJECT_ID).eet, false);
+  assertEquals(mapOrderToStornoInvoice(baseOrder(), baseItems(), ORIGINAL).eet, false);
 });

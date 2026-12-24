@@ -48,83 +48,100 @@ Deno.test("FakturoidClient.getToken — refreshes when within 5 minutes of expir
   assertEquals(calls.length, 2);
 });
 
-Deno.test("FakturoidClient.createInvoice — happy path", async () => {
-  const { fn, calls } = makeFakeFetch([
-    { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
-    { status: 201, body: { id: 42, number: "2026-0042", public_html_url: "https://app.fakturoid.cz/test/invoices/42", pdf_url: "...", state: "open", total: "499.00" } },
-  ]);
-  const client = new FakturoidClient(CFG, fn);
-  const invoice = await client.createInvoice({
-    subject_id: 7,
-    lines: [{ name: "Item", quantity: 1, unit_price: "499", vat_rate: 0 }],
-    currency: "CZK", language: "cz", payment_method: "card",
-    issued_on: "2026-05-16", taxable_fulfillment_due: "2026-05-16", due_on: "2026-05-16",
-  });
-  assertEquals(invoice.id, 42);
+const TOKEN = { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } };
+const DOCUMENT = { id: 42, number: "2026-0042", custom_id: "ord-1", status: "open", public_html_url: "u" };
+const PAYLOAD = {
+  subject_id: 7,
+  custom_id: "ord-1",
+  lines: [{ name: "Item", quantity: 1, unit_price: "499", vat_rate: 0 }],
+  currency: "CZK", language: "cz", payment_method: "card",
+  issued_on: "2026-05-16", due_on: "2026-05-16",
+};
+const methods = (calls: FetchCall[]) => calls.map((c) => c.init?.method);
+
+Deno.test("FakturoidClient.findOrCreateInvoice — looks the document up, then creates it", async () => {
+  const { fn, calls } = makeFakeFetch([TOKEN, { status: 200, body: [] }, { status: 201, body: DOCUMENT }]);
+  const invoice = await new FakturoidClient(CFG, fn).findOrCreateInvoice(PAYLOAD);
   assertEquals(invoice.number, "2026-0042");
-  assertEquals(calls[1].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices.json");
-  assertEquals(calls[1].init?.method, "POST");
-  const body = JSON.parse(calls[1].init!.body as string);
-  assertEquals(body.invoice.subject_id, 7);
+  assertEquals(methods(calls), ["POST", "GET", "POST"]);
+  assertEquals(calls[1].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices.json?custom_id=ord-1");
+  assertEquals(calls[2].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices.json");
+  assertEquals(JSON.parse(calls[2].init!.body as string), { invoice: PAYLOAD });
 });
 
-Deno.test("FakturoidClient.createSubject — POSTs /subjects.json and returns id", async () => {
+Deno.test("FakturoidClient.findOrCreateInvoice — an existing document is returned, not created again", async () => {
+  const { fn, calls } = makeFakeFetch([TOKEN, { status: 200, body: [DOCUMENT] }]);
+  assertEquals((await new FakturoidClient(CFG, fn).findOrCreateInvoice(PAYLOAD)).id, 42);
+  assertEquals(methods(calls), ["POST", "GET"]);
+});
+
+Deno.test("FakturoidClient.findOrCreateInvoice — cancelled and foreign documents do not count", async () => {
   const { fn, calls } = makeFakeFetch([
-    { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
-    { status: 201, body: { id: 555, name: "Jan Novák" } },
+    TOKEN,
+    { status: 200, body: [{ ...DOCUMENT, id: 1, status: "cancelled" }, { ...DOCUMENT, id: 2, custom_id: "ord-2" }] },
+    { status: 201, body: DOCUMENT },
   ]);
-  const client = new FakturoidClient(CFG, fn);
-  const subject = await client.createSubject({
-    name: "Jan Novák",
-    email: "buyer@example.cz",
-    country: "CZ",
-  });
-  assertEquals(subject.id, 555);
-  assertEquals(calls[1].url, "https://app.fakturoid.cz/api/v3/accounts/test/subjects.json");
-  assertEquals(calls[1].init?.method, "POST");
-  const body = JSON.parse(calls[1].init!.body as string);
-  assertEquals(body.name, "Jan Novák");
-  assertEquals(body.country, "CZ");
+  assertEquals((await new FakturoidClient(CFG, fn).findOrCreateInvoice(PAYLOAD)).id, 42);
+  assertEquals(methods(calls), ["POST", "GET", "POST"]);
 });
 
-Deno.test("FakturoidClient.createInvoice — retries 3x on 500", async () => {
+Deno.test("FakturoidClient.findOrCreateInvoice — a lost answer does not create a second document", async () => {
   const { fn, calls } = makeFakeFetch([
-    { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
-    { status: 500, body: { message: "down" } },
-    { status: 500, body: { message: "down" } },
-    { status: 201, body: { id: 42, number: "2026-0042", public_html_url: "u", pdf_url: "p", state: "open", total: "499.00" } },
+    TOKEN,
+    { status: 200, body: [] },
+    { status: 502, body: {} }, // doklad vznikl, odpověď se ztratila
+    { status: 200, body: [DOCUMENT] },
   ]);
   const client = new FakturoidClient(CFG, fn, { baseDelayMs: 0 });
-  const invoice = await client.createInvoice({} as never);
-  assertEquals(invoice.id, 42);
-  assertEquals(calls.length, 4);
+  assertEquals((await client.findOrCreateInvoice(PAYLOAD)).id, 42);
+  assertEquals(methods(calls), ["POST", "GET", "POST", "GET"]);
 });
 
-Deno.test("FakturoidClient.createInvoice — 422 does NOT retry", async () => {
+Deno.test("FakturoidClient.findOrCreateInvoice — a dropped connection does not create a second document", async () => {
+  const { fn, calls } = makeFakeFetch([TOKEN, { status: 200, body: [] }, { status: 200, body: [DOCUMENT] }]);
+  let dropped = 0;
+  const client = new FakturoidClient(CFG, (url, init) => {
+    if (init?.method === "POST" && String(url).endsWith("/invoices.json")) {
+      dropped++;
+      return Promise.reject(new TypeError("connection reset"));
+    }
+    return fn(url, init);
+  }, { baseDelayMs: 0 });
+  assertEquals((await client.findOrCreateInvoice(PAYLOAD)).id, 42);
+  assertEquals(dropped, 1);
+  assertEquals(methods(calls), ["POST", "GET", "GET"]);
+});
+
+Deno.test("FakturoidClient.findOrCreateInvoice — gives up after three attempts", async () => {
   const { fn, calls } = makeFakeFetch([
-    { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
-    { status: 422, body: { errors: { "subject.name": ["can't be blank"] } } },
+    TOKEN,
+    { status: 200, body: [] }, { status: 500, body: {} },
+    { status: 200, body: [] }, { status: 500, body: {} },
+    { status: 200, body: [] }, { status: 500, body: {} },
   ]);
   const client = new FakturoidClient(CFG, fn, { baseDelayMs: 0 });
-  await assertRejects(
-    () => client.createInvoice({} as never),
-    Error,
-    "422",
-  );
-  assertEquals(calls.length, 2);
+  await assertRejects(() => client.findOrCreateInvoice(PAYLOAD), Error, "500");
+  assertEquals(calls.length, 7);
 });
 
-Deno.test("FakturoidClient.createInvoice — refreshes token on 401 and retries once", async () => {
+Deno.test("FakturoidClient.findOrCreateInvoice — 422 does NOT retry", async () => {
+  const { fn, calls } = makeFakeFetch([TOKEN, { status: 200, body: [] }, { status: 422, body: { errors: { lines: ["bad"] } } }]);
+  const client = new FakturoidClient(CFG, fn, { baseDelayMs: 0 });
+  await assertRejects(() => client.findOrCreateInvoice(PAYLOAD), Error, "422");
+  assertEquals(calls.length, 3);
+});
+
+Deno.test("FakturoidClient — refreshes token on 401 and retries", async () => {
   const { fn, calls } = makeFakeFetch([
     { status: 200, body: { access_token: "tok_old", expires_in: 7200, token_type: "Bearer" } },
     { status: 401, body: {} },
     { status: 200, body: { access_token: "tok_new", expires_in: 7200, token_type: "Bearer" } },
-    { status: 201, body: { id: 1, number: "2026-0001", public_html_url: "u", pdf_url: "p", state: "open", total: "499.00" } },
+    { status: 200, body: DOCUMENT },
   ]);
   const client = new FakturoidClient(CFG, fn, { baseDelayMs: 0 });
-  const inv = await client.createInvoice({} as never);
-  assertEquals(inv.id, 1);
+  assertEquals((await client.getInvoice("42")).id, 42);
   assertEquals(calls.length, 4);
+  assertEquals(calls[3].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices/42.json");
 });
 
 Deno.test("FakturoidClient.downloadPdf — returns bytes", async () => {
@@ -191,12 +208,13 @@ Deno.test("FakturoidClient.recordPayment — POSTs /invoices/{id}/payments.json 
   const body = JSON.parse(calls[1].init!.body as string);
   assertEquals(body.paid_on, "2026-05-20");
   assertEquals(body.mark_document_as_paid, true);
+  assertEquals(body.send_thank_you_email, false);
 });
 
 Deno.test("FakturoidClient.findOrCreateSubject — returns existing when custom_id lookup hits", async () => {
   const { fn, calls } = makeFakeFetch([
     { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
-    { status: 200, body: [{ id: 999, name: "Jan Novák" }] },
+    { status: 200, body: [{ id: 999, name: "Jan Novák", custom_id: "buyer@example.cz" }] },
   ]);
   const client = new FakturoidClient(CFG, fn);
   const subject = await client.findOrCreateSubject({
@@ -215,7 +233,7 @@ Deno.test("FakturoidClient.findOrCreateSubject — returns existing when custom_
   );
 });
 
-Deno.test("FakturoidClient.findOrCreateSubject — falls back to createSubject when lookup returns empty", async () => {
+Deno.test("FakturoidClient.findOrCreateSubject — creates the contact when lookup returns empty", async () => {
   const { fn, calls } = makeFakeFetch([
     { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
     { status: 200, body: [] },
@@ -234,6 +252,7 @@ Deno.test("FakturoidClient.findOrCreateSubject — falls back to createSubject w
   assertEquals(calls[1].init?.method, "GET");
   assertEquals(calls[2].init?.method, "POST");
   assertEquals(calls[2].url, "https://app.fakturoid.cz/api/v3/accounts/test/subjects.json");
+  assertEquals(JSON.parse(calls[2].init!.body as string).name, "Jan Novák");
 });
 
 Deno.test("FakturoidClient.cancelInvoice — calls /invoices/{id}/fire.json?event=cancel", async () => {
@@ -249,15 +268,15 @@ Deno.test("FakturoidClient.cancelInvoice — calls /invoices/{id}/fire.json?even
 
 Deno.test("FakturoidClient with persister — loads token from DB on first call", async () => {
   const { fn, calls } = makeFakeFetch([
-    { status: 201, body: { id: 1, number: "2026-0001", public_html_url: "u", pdf_url: "p", state: "open", total: "499.00" } },
+    { status: 200, body: DOCUMENT },
   ]);
   const persister = {
     load: async () => ({ token: "tok_persisted", expiresAt: new Date(Date.now() + 7200_000) }),
     save: async () => {},
   };
   const client = new FakturoidClient(CFG, fn, { persister });
-  await client.createInvoice({} as never);
-  // Only one fetch: invoice POST. No /oauth/token call because persister provided the token.
+  await client.getInvoice("42");
+  // Only one fetch: the invoice. No /oauth/token call because persister provided the token.
   assertEquals(calls.length, 1);
 });
 

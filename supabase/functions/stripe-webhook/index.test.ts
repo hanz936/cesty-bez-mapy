@@ -38,6 +38,7 @@ const DEFAULTS = {
   stripeFails: "" as "" | "session" | "lines",
   productsFail: false,
   orderMissing: false, // vrácená platba bez objednávky
+  refundedOrder: null as Record<string, unknown> | null, // vrácená objednávka, bez ní zápis selže
   user: "exists" as "exists" | "deleted" | "unavailable",
   rpc: { status: 200, body: { order_id: "order-1", was_created: true, linked_request_ids: [] as string[] } as unknown },
 };
@@ -45,6 +46,7 @@ let state = DEFAULTS;
 // deno-lint-ignore no-explicit-any
 let orders: any[] = [];
 let mails: string[] = [];
+let invoiceCalls: unknown[] = []; // volání create-invoice
 let reports: string[] = [];
 let errorLogs: string[] = [];
 
@@ -110,6 +112,11 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
       url.searchParams.get("id")?.includes(p.id) && (p.is_active || !url.searchParams.has("is_active"))
     ));
   }
+  if (url.pathname.endsWith("/functions/v1/create-invoice")) {
+    invoiceCalls.push(await req.json());
+    return json({ status: "stornoed" });
+  }
+  if (url.pathname.endsWith("/orders") && state.refundedOrder) return json(state.refundedOrder);
   if (url.pathname.endsWith("/orders") && state.type === "charge.refunded") {
     return state.orderMissing ? json({ code: "PGRST116", message: "no rows" }, 406) : json({ message: "boom" }, 500);
   }
@@ -135,6 +142,7 @@ async function deliver(overrides: Partial<typeof DEFAULTS> = {}): Promise<number
   state = { ...DEFAULTS, ...overrides };
   orders = [];
   mails = [];
+  invoiceCalls = [];
   reports = [];
   errorLogs = [];
   const body = JSON.stringify({
@@ -362,4 +370,50 @@ Deno.test("a refund that cannot be stored answers 500 and is reported", async ()
 Deno.test("a refund without a matching order is accepted", async () => {
   assertEquals(await deliver({ type: "charge.refunded", orderMissing: true }), 200);
   assertEquals(reports, []);
+});
+
+const refund = (amount: number, refundEmailSentAt: string | null = null): Partial<typeof DEFAULTS> => ({
+  type: "charge.refunded",
+  event: { id: "ch_1", object: "charge", amount_refunded: amount * 100, refunded: amount === 100 },
+  refundedOrder: {
+    id: "order-1",
+    customer_email: "customer@example.com",
+    customer_name: "Jana",
+    refund_email_sent_at: refundEmailSentAt,
+    total_amount: 100,
+  },
+});
+const STORNO = [{ order_id: "order-1", action: "storno_invoice" }];
+
+Deno.test("a full refund sends one e-mail and asks for the storno", async () => {
+  assertEquals(await deliver(refund(100)), 200);
+  assertEquals(mails.length, 1);
+  assertEquals(invoiceCalls, STORNO);
+});
+
+Deno.test("the storno does not depend on the refund e-mail sent earlier", async () => {
+  assertEquals(await deliver(refund(100, "2026-01-01T10:00:00+00:00")), 200);
+  assertEquals(mails, []);
+  assertEquals(invoiceCalls, STORNO);
+});
+
+Deno.test("a partial refund asks for no storno", async () => {
+  assertEquals(await deliver(refund(40)), 200);
+  assertEquals(mails.length, 1);
+  assertEquals(invoiceCalls, []);
+});
+
+Deno.test("the answer to Stripe does not wait for the storno", async () => {
+  const background: Promise<unknown>[] = [];
+  // deno-lint-ignore no-explicit-any
+  (globalThis as any).EdgeRuntime = { waitUntil: (p: Promise<unknown>) => background.push(p) };
+  try {
+    assertEquals(await deliver(refund(100)), 200);
+    assertEquals(background.length, 1);
+    await Promise.all(background);
+    assertEquals(invoiceCalls, STORNO);
+  } finally {
+    // deno-lint-ignore no-explicit-any
+    delete (globalThis as any).EdgeRuntime;
+  }
 });
