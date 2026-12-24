@@ -1,7 +1,7 @@
 // mapping.test.ts
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { mapOrderToInvoice, mapOrderToStornoInvoice, mapOrderToSubject } from "./mapping.ts";
-import type { FakturoidInvoiceResponse, OrderRow, OrderItemRow } from "./types.ts";
+import type { FakturoidInvoicePayload, FakturoidInvoiceResponse, OrderRow, OrderItemRow } from "./types.ts";
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SUBJECT_ID = 12345;
@@ -55,17 +55,18 @@ Deno.test("mapOrderToSubject — B2C order has name+email+country+custom_id", ()
   assertEquals(subject.street, undefined);
 });
 
+const COMPANY: Partial<OrderRow> = {
+  is_company: true,
+  company_name: "Acme s.r.o.",
+  company_ico: "27082440",
+  company_dic: "CZ27082440",
+  billing_street: "Václavské nám. 1",
+  billing_city: "Praha",
+  billing_zip: "11000",
+};
+
 Deno.test("mapOrderToSubject — B2B order includes IČO, DIČ, address, custom_id", () => {
-  const order = baseOrder({
-    is_company: true,
-    company_name: "Acme s.r.o.",
-    company_ico: "27082440",
-    company_dic: "CZ27082440",
-    billing_street: "Václavské nám. 1",
-    billing_city: "Praha",
-    billing_zip: "11000",
-  });
-  const subject = mapOrderToSubject(order);
+  const subject = mapOrderToSubject(baseOrder(COMPANY));
   assertEquals(subject.name, "Acme s.r.o.");
   assertEquals(subject.registration_no, "27082440");
   assertEquals(subject.vat_no, "CZ27082440");
@@ -73,7 +74,46 @@ Deno.test("mapOrderToSubject — B2B order includes IČO, DIČ, address, custom_
   assertEquals(subject.city, "Praha");
   assertEquals(subject.zip, "11000");
   assertEquals(subject.country, "CZ");
-  assertEquals(subject.custom_id, "buyer@example.cz");
+  assertEquals(subject.custom_id, "buyer@example.cz:27082440");
+});
+
+Deno.test("mapOrderToSubject — the key ignores letter case and spaces in the e-mail", () => {
+  const customer_email = " Buyer@Example.CZ ";
+  assertEquals(mapOrderToSubject(baseOrder({ customer_email })).custom_id, "buyer@example.cz");
+  assertEquals(mapOrderToSubject(baseOrder({ ...COMPANY, customer_email })).custom_id, "buyer@example.cz:27082440");
+});
+
+const clientOf = (payload: FakturoidInvoicePayload) =>
+  Object.fromEntries(Object.entries(payload).filter(([key]) => key.startsWith("client_")));
+
+Deno.test("mapOrderToInvoice — a company is on the invoice with all its details", () => {
+  const expected = {
+    client_name: "Acme s.r.o.",
+    client_street: "Václavské nám. 1",
+    client_city: "Praha",
+    client_zip: "11000",
+    client_country: "CZ",
+    client_registration_no: "27082440",
+    client_vat_no: "CZ27082440",
+  };
+  assertEquals(clientOf(mapOrderToInvoice(baseOrder(COMPANY), baseItems(), SUBJECT_ID)), expected);
+  // DIČ je nepovinné
+  assertEquals(
+    clientOf(mapOrderToInvoice(baseOrder({ ...COMPANY, company_dic: null }), baseItems(), SUBJECT_ID)),
+    { ...expected, client_vat_no: "" },
+  );
+});
+
+Deno.test("mapOrderToInvoice — a person has the company details explicitly empty", () => {
+  assertEquals(clientOf(mapOrderToInvoice(baseOrder({ ...COMPANY, is_company: false }), baseItems(), SUBJECT_ID)), {
+    client_name: "Jan Novák",
+    client_street: "",
+    client_city: "",
+    client_zip: "",
+    client_country: "CZ",
+    client_registration_no: "",
+    client_vat_no: "",
+  });
 });
 
 Deno.test("mapOrderToInvoice — references subject_id, no inline subject", () => {
@@ -159,7 +199,7 @@ Deno.test("mapOrderToStornoInvoice — the customer is copied from the original 
   assertEquals(payload.client_zip, "11000");
   assertEquals(payload.client_country, "CZ");
   assertEquals(payload.client_registration_no, "27082440");
-  assertEquals(payload.client_vat_no, null);
+  assertEquals(payload.client_vat_no, ""); // null by nechalo rozhodnout kontakt
 });
 
 Deno.test("mapOrderToStornoInvoice — note references original invoice and Stripe refund", () => {

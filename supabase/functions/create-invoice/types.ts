@@ -11,7 +11,7 @@ export interface FakturoidSubjectPayload {
   city?: string;
   zip?: string;
   country: string;           // "CZ"
-  custom_id: string;         // stable identifier for dedup lookup (= customer email)
+  custom_id: string;         // stable identifier for dedup lookup (e-mail, company: e-mail:IČO)
 }
 
 export interface FakturoidSubjectResponse {
@@ -39,7 +39,7 @@ export interface FakturoidClientFields {
   client_vat_no: string | null;           // DIČ
 }
 
-export interface FakturoidInvoicePayload extends Partial<FakturoidClientFields> {
+export interface FakturoidInvoicePayload extends FakturoidClientFields {
   subject_id: number;
   lines: FakturoidLine[];
   currency: string;

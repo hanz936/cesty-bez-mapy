@@ -19,6 +19,7 @@ const COMPANY = {
 type Row = Record<string, any>;
 let order: Row;
 let documents: Row[]; // doklady ve Fakturoidu
+let contacts: Row[]; // kontakty ve Fakturoidu
 let created: Row[]; // co přišlo na POST /invoices.json
 let payments: { id: number; body: Row }[];
 let mails: Row[];
@@ -62,7 +63,13 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
   if (url.host === "app.fakturoid.cz") {
     if (path.endsWith("/oauth/token")) return json({ access_token: "tok", expires_in: 7200, token_type: "Bearer" });
     if (path.endsWith("/download.pdf")) return new Response(new Uint8Array([37, 80, 68, 70]));
-    if (path.endsWith("/subjects.json")) return json([{ id: 7, name: "Jana", custom_id: url.searchParams.get("custom_id") }]);
+    if (path.endsWith("/subjects.json") && req.method === "GET") {
+      return json(contacts.filter((c) => c.custom_id === url.searchParams.get("custom_id")));
+    }
+    if (path.endsWith("/subjects.json")) {
+      contacts.push({ ...await req.json(), id: 7 + contacts.length });
+      return json(contacts.at(-1), 201);
+    }
     if (path.endsWith("/payments.json")) {
       payments.push({ id: Number(path.split("/").at(-2)), body: await req.json() });
       return json({}, 201);
@@ -135,6 +142,7 @@ function reset(overrides: Row = {}) {
     ...overrides,
   };
   documents = [{ id: 42, number: "FA-42", custom_id: ORDER, subject_id: 99, status: "paid", ...COMPANY }];
+  contacts = [{ id: 7, name: "Jana", custom_id: "customer@example.com" }];
   created = [];
   payments = [];
   mails = [];
@@ -184,6 +192,33 @@ Deno.test("two invoice requests at once issue one document", async () => {
   assertEquals(created.length, 1);
   assertEquals(order.fakturoid_invoice_id, "100");
   assertEquals(order.invoice_error, null);
+});
+
+Deno.test("a company order on a known e-mail is invoiced to the company", async () => {
+  const company = {
+    ...NOT_INVOICED,
+    is_company: true,
+    company_name: "Acme s.r.o.",
+    company_ico: "27082440",
+    company_dic: "CZ27082440",
+    billing_street: "Václavské nám. 1",
+    billing_city: "Praha",
+    billing_zip: "11000",
+  };
+  reset(company);
+  const invoiced = async (values: Row) => {
+    order = { ...order, ...NOT_INVOICED, ...values };
+    documents = [];
+    assertEquals((await call("create")).status, "created");
+    const { subject_id, client_name, client_registration_no } = created.at(-1)!;
+    return { subject_id, client_name, client_registration_no };
+  };
+  const acme = { subject_id: 8, client_name: "Acme s.r.o.", client_registration_no: "27082440" };
+  assertEquals(await invoiced({}), acme);
+  assertEquals(contacts[1].registration_no, "27082440");
+  assertEquals(await invoiced({ customer_email: "Customer@Example.com" }), acme); // stejný kontakt
+  assertEquals(await invoiced({ is_company: false }), { subject_id: 7, client_name: "Jana", client_registration_no: "" });
+  assertEquals(contacts.length, 2);
 });
 
 Deno.test("a storno that was issued but not saved is taken over, not issued again", async () => {

@@ -1,6 +1,6 @@
 // mapping.ts
 import type {
-  FakturoidInvoicePayload, FakturoidInvoiceResponse, FakturoidSubjectPayload,
+  FakturoidClientFields, FakturoidInvoicePayload, FakturoidInvoiceResponse, FakturoidSubjectPayload,
   OrderRow, OrderItemRow,
 } from "./types.ts";
 
@@ -8,7 +8,9 @@ export function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+/** Kontakt se hledá podle custom_id a už se nepřepisuje, proto má firma na stejném e-mailu vlastní. */
 export function mapOrderToSubject(order: OrderRow): FakturoidSubjectPayload {
+  const email = order.customer_email.trim().toLowerCase();
   if (order.is_company) {
     return {
       name: order.company_name!,
@@ -19,14 +21,39 @@ export function mapOrderToSubject(order: OrderRow): FakturoidSubjectPayload {
       city: order.billing_city!,
       zip: order.billing_zip!,
       country: "CZ",
-      custom_id: order.customer_email,
+      custom_id: `${email}:${order.company_ico}`,
     };
   }
   return {
     name: order.customer_name,
     email: order.customer_email,
     country: "CZ",
-    custom_id: order.customer_email,
+    custom_id: email,
+  };
+}
+
+/** Odběratel přímo na faktuře. Vždy všechna pole, i prázdná, aby se nedoplnila z kontaktu,
+ *  který může nést starší údaje. */
+function mapOrderToClient(order: OrderRow): FakturoidClientFields {
+  if (order.is_company) {
+    return {
+      client_name: order.company_name!,
+      client_street: order.billing_street!,
+      client_city: order.billing_city!,
+      client_zip: order.billing_zip!,
+      client_country: "CZ",
+      client_registration_no: order.company_ico!,
+      client_vat_no: order.company_dic ?? "",
+    };
+  }
+  return {
+    client_name: order.customer_name,
+    client_street: "",
+    client_city: "",
+    client_zip: "",
+    client_country: "CZ",
+    client_registration_no: "",
+    client_vat_no: "",
   };
 }
 
@@ -46,6 +73,7 @@ export function mapOrderToInvoice(
 
   return {
     subject_id: subjectId,
+    ...mapOrderToClient(order),
     lines,
     currency: "CZK",
     language: "cz",
@@ -77,12 +105,12 @@ export function mapOrderToStornoInvoice(
   return {
     subject_id: original.subject_id,
     client_name: original.client_name,
-    client_street: original.client_street,
-    client_city: original.client_city,
-    client_zip: original.client_zip,
+    client_street: original.client_street ?? "",
+    client_city: original.client_city ?? "",
+    client_zip: original.client_zip ?? "",
     client_country: original.client_country,
-    client_registration_no: original.client_registration_no,
-    client_vat_no: original.client_vat_no,
+    client_registration_no: original.client_registration_no ?? "",
+    client_vat_no: original.client_vat_no ?? "",
     lines,
     currency: "CZK",
     language: "cz",

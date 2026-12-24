@@ -56,6 +56,8 @@ const PAYLOAD = {
   lines: [{ name: "Item", quantity: 1, unit_price: "499", vat_rate: 0 }],
   currency: "CZK", language: "cz", payment_method: "card",
   issued_on: "2026-05-16", due_on: "2026-05-16",
+  client_name: "Jan Novák", client_street: "", client_city: "", client_zip: "", client_country: "CZ",
+  client_registration_no: "", client_vat_no: "",
 };
 const methods = (calls: FetchCall[]) => calls.map((c) => c.init?.method);
 
