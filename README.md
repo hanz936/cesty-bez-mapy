@@ -29,7 +29,7 @@ cp .env.example .env
 ```
 Vyplň své Supabase údaje v `.env` souboru:
 - `VITE_SUPABASE_URL` - URL tvého Supabase projektu
-- `VITE_SUPABASE_ANON_KEY` - Anon key z Supabase dashboardu
+- `VITE_SUPABASE_ANON_KEY` - Publishable key (`sb_publishable_...`) z Supabase dashboardu; název proměnné zůstal z doby anon klíče
 
 4. **Spusť vývojový server**
 ```bash
@@ -42,14 +42,14 @@ Pro práci s Supabase databází:
 
 1. Vytvoř account na [supabase.com](https://supabase.com)
 2. Vytvoř nový projekt  
-3. Zkopíruj URL a Anon key do `.env` souboru
+3. Zkopíruj URL a publishable key do `.env` souboru
 4. Nastav Row Level Security (RLS) podle potřeby
 
 ## 🔒 Bezpečnost
 
 - ❌ **NIKDY** necommituj `.env` soubory
-- ✅ Používej pouze `VITE_SUPABASE_ANON_KEY` (public key) ve frontend kódu
-- ✅ Service Role Key používej pouze pro server-side operace
+- ✅ Ve frontend kódu používej jen publishable key (`VITE_SUPABASE_ANON_KEY`)
+- ✅ Secret key (`sb_secret_...`) používej jen na serveru, nikdy s prefixem `VITE_`
 
 ## 📱 Funkcionality
 
