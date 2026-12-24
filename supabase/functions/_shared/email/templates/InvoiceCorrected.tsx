@@ -4,7 +4,7 @@ import * as React from "react";
 import { BrandLayout } from "./BrandLayout.tsx";
 import { colors, sizes } from "./styles.ts";
 import { vocativeFirstName } from "../vocative.ts";
-import type { InvoiceCorrectedProps } from "../types.ts";
+import type { InvoiceProps } from "../types.ts";
 
 const textStyle: React.CSSProperties = {
   fontSize: sizes.bodyText,
@@ -20,17 +20,17 @@ const noteStyle: React.CSSProperties = {
   margin: 0,
 };
 
-export function InvoiceCorrected(props: InvoiceCorrectedProps): React.ReactElement {
+export function InvoiceCorrected(props: InvoiceProps): React.ReactElement {
   const greeting = vocativeFirstName(props.customerName);
   return (
     <BrandLayout
-      preview={`Opravená faktura ${props.newInvoiceNumber}`}
-      heroHeading={`Opravená faktura ${props.newInvoiceNumber}`}
-      heroIntro={`Ahoj ${greeting}, vystavili jsme novou fakturu ${props.newInvoiceNumber}. Původní fakturu ${props.oldInvoiceNumber} jsme stornovali.`}
+      preview={`Opravená faktura ${props.invoiceNumber}`}
+      heroHeading={`Opravená faktura ${props.invoiceNumber}`}
+      heroIntro={`Ahoj ${greeting}, na faktuře ${props.invoiceNumber} jsme opravili fakturační údaje. Opravenou najdeš v příloze.`}
       footerSignoff="Měj se hezky,"
     >
       <Text style={textStyle}>
-        Použij prosím přiloženou fakturu pro účetnictví. Starou nepoužívej.
+        Číslo, datum i částka zůstávají stejné. Přiložená faktura nahrazuje předchozí verzi, tu už prosím nepoužívej.
       </Text>
       <Text style={noteStyle}>
         Pokud máš jakékoliv otázky k fakturaci, odpověz na tento email a ozveme se.
@@ -44,6 +44,5 @@ export default InvoiceCorrected;
 InvoiceCorrected.PreviewProps = {
   customerName: "Jana Nováková",
   orderId: "ord-12345",
-  oldInvoiceNumber: "2026-0042",
-  newInvoiceNumber: "2026-0043",
-} satisfies InvoiceCorrectedProps;
+  invoiceNumber: "2026-0042",
+} satisfies InvoiceProps;
