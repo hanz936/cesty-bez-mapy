@@ -144,6 +144,7 @@ export class FakturoidClient {
     resource: "subjects" | "invoices",
     customId: string,
     body: unknown,
+    reuse = (existing: T): T | Promise<T> => existing,
   ): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       const found = await this.#request<T[]>(
@@ -151,7 +152,7 @@ export class FakturoidClient {
         { method: "GET" },
       );
       const existing = found.find((r) => r.custom_id === customId && r.status !== "cancelled");
-      if (existing) return existing;
+      if (existing) return await reuse(existing);
       try {
         return await this.#request<T>(`/${resource}.json`, { method: "POST", body: JSON.stringify(body) }, true, 1);
       } catch (e) {
@@ -166,19 +167,36 @@ export class FakturoidClient {
   }
 
   findOrCreateInvoice(payload: FakturoidInvoicePayload): Promise<FakturoidInvoiceResponse> {
-    return this.#findOrCreate("invoices", payload.custom_id, { invoice: payload });
+    const {
+      subject_id, client_name, client_street, client_city, client_zip, client_country, client_registration_no, client_vat_no,
+    } = payload;
+    const customer = {
+      subject_id, client_name, client_street, client_city, client_zip, client_country, client_registration_no, client_vat_no,
+    };
+    // Doklad z nedokončeného pokusu mohl vzniknout ještě se starými údaji odběratele.
+    return this.#findOrCreate<FakturoidInvoiceResponse>("invoices", payload.custom_id, { invoice: payload }, (existing) =>
+      (Object.keys(customer) as (keyof typeof customer)[]).every((key) => (existing[key] ?? "") === (customer[key] ?? ""))
+        ? existing
+        : this.updateInvoice(String(existing.id), customer));
   }
 
   getInvoice(invoiceId: string): Promise<FakturoidInvoiceResponse> {
     return this.#request(`/invoices/${invoiceId}.json`, { method: "GET" });
   }
 
-  /** Opraví odběratele na vystaveném dokladu. Číslo, položky a částky zůstanou. */
-  updateInvoice(
+  /** Opraví odběratele na vystaveném dokladu. Číslo, položky a částky zůstanou.
+   *  Potom chvíli čeká: Fakturoid vyrábí PDF znovu a hned by mohl vydat staré. */
+  async updateInvoice(
     invoiceId: string,
     change: { subject_id: number } & FakturoidClientFields,
+    delayMs = 2000,
   ): Promise<FakturoidInvoiceResponse> {
-    return this.#request(`/invoices/${invoiceId}.json`, { method: "PATCH", body: JSON.stringify(change) });
+    const updated = await this.#request<FakturoidInvoiceResponse>(
+      `/invoices/${invoiceId}.json`,
+      { method: "PATCH", body: JSON.stringify(change) },
+    );
+    await new Promise((r) => setTimeout(r, delayMs));
+    return updated;
   }
 
   async recordPayment(invoiceId: number, paidOn: string): Promise<void> {

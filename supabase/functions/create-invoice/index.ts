@@ -145,6 +145,7 @@ function toOrderRow(row: Database["public"]["Tables"]["orders"]["Row"]): OrderRo
 
 // Text vidí admin u objednávky i v Přehledu. Když běh spadne, zámek zůstane a upozorní na nedokončený doklad.
 const LOCK_NOTE = "Doklad se právě zpracovává. Pokud to trvá déle než 10 minut, spusťte akci znovu.";
+const UNFINISHED_NOTE = "Úprava faktury možná nedoběhla. Uložte fakturační údaje znovu.";
 const LOCK_TTL_MS = 10 * 60_000; // déle než nejdelší běh funkce (400 s na tarifu Pro)
 
 /** Zamkne objednávku pro vystavení jednoho dokladu a vrátí její čerstvý stav, nebo null, když doklad právě
@@ -323,6 +324,9 @@ async function actionResendEmail(orderId: string): Promise<Response> {
       order.fakturoid_invoice_number,
       `invoice-retry/${order.id}/${attempt}`,
     );
+    // Chyba po neodeslaném e-mailu je tím vyřešená. Zámek, nedokončená úprava a chybějící storno ne.
+    await supabase.from("orders").update({ invoice_error: null }).eq("id", orderId).neq("status", "refunded")
+      .isDistinct("invoice_error", LOCK_NOTE).isDistinct("invoice_error", UNFINISHED_NOTE);
     return jsonOk({ status: "resent" });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -371,8 +375,6 @@ async function actionStornoInvoice(orderId: string): Promise<Response> {
   return jsonOk({ status: "stornoed", storno_id: storno.id });
 }
 
-const UNFINISHED_NOTE = "Úprava faktury možná nedoběhla. Uložte fakturační údaje znovu.";
-
 /** Opraví odběratele na stejné faktuře (stejné číslo a částka) a potom v objednávce. Faktura je první,
  *  protože ji Fakturoid může odmítnout. Bez vystavené faktury uloží jen objednávku. */
 async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvoiceCtx["userClaims"]): Promise<Response> {
@@ -383,18 +385,12 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
     return jsonOk({ status: "has_storno", error: "Faktura už má storno, fakturační údaje nejde změnit." });
   }
   if (loaded.updated_at !== body.updated_at) {
-    return jsonOk({ status: "changed", error: "Objednávka se mezitím změnila. Načtěte ji znovu a úpravu zopakujte." });
+    return jsonOk({ status: "changed", error: "Objednávka se mezitím změnila. Zavřete okno, zkontrolujte údaje a úpravu zopakujte." });
   }
   const invoiceId = loaded.fakturoid_invoice_id;
   const order = await lockOrder(loaded, invoiceId ? "fakturoid_storno_id" : "fakturoid_invoice_id", true);
   if (!order) return busy();
   const previous = previousError(loaded);
-
-  if (!invoiceId) {
-    await saveOrder(order.id, { ...billing, invoice_error: previous });
-    return jsonOk({ status: "billing_saved" });
-  }
-
   const corrected = { ...order, ...billing };
   let logId: string | null = null;
   const finishLog = async (values: Database["public"]["Tables"]["integration_logs"]["Update"]) => {
@@ -402,6 +398,10 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
     if (error) logError("integration_logs_update_failed", { order_id: order.id, message: error.message });
   };
   try {
+    if (!invoiceId) {
+      await saveOrder(order.id, { ...billing, invoice_error: previous });
+      return jsonOk({ status: "billing_saved" });
+    }
     const before = await fakturoid.getInvoice(invoiceId);
     const subject = await fakturoid.findOrCreateSubject(mapOrderToSubject(corrected));
     // Kdo, kdy a co měnil, se zapisuje ještě před změnou: bez záznamu se odeslaná faktura nesmí změnit.
@@ -420,32 +420,32 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const unchanged = !logId || e instanceof RejectedError;
-    await supabase.from("orders").update({ invoice_error: unchanged ? previous : UNFINISHED_NOTE }).eq("id", order.id);
+    const { data: unlocked } = await supabase.from("orders")
+      .update({ invoice_error: unchanged ? previous : UNFINISHED_NOTE }).eq("id", order.id).select("updated_at");
+    // S novou verzí objednávky může admin uložit znovu ze stejného okna.
+    const failed = (status: string, error: string) => jsonOk({ status, error, updated_at: unlocked?.[0]?.updated_at });
     if (logId) await finishLog({ status: "failed", error_message: msg });
     else await logIntegration(order.id, "update_invoice", false, msg);
     logError("update_invoice_failed", { order_id: order.id, message: msg });
     if (msg.includes("document_locked")) {
-      return jsonOk({
-        status: "not_updated",
-        error: "Faktura je ve Fakturoidu zamčená, nic se nezměnilo. Odemkněte ji tam a uložte údaje znovu.",
-      });
+      return failed(
+        "not_updated",
+        "Faktura je ve Fakturoidu zamčená, nic se nezměnilo. Odemkněte ji tam a uložte údaje znovu.",
+      );
     }
     await sendAlertEmail(order.id, "update_invoice", unchanged ? msg : `${UNFINISHED_NOTE} (${msg})`);
-    if (!unchanged) return jsonOk({ status: "error", error: UNFINISHED_NOTE });
-    return jsonOk({
-      status: "not_updated",
-      error: e instanceof RejectedError
+    if (!unchanged) return failed("error", UNFINISHED_NOTE);
+    return failed(
+      "not_updated",
+      e instanceof RejectedError
         ? "Fakturoid údaje odmítl, nic se nezměnilo. Zkontrolujte IČO, DIČ a adresu."
         : "Úprava se nepovedla, nic se nezměnilo. Zkuste to znovu.",
-    });
+    );
   }
 
   const number = order.fakturoid_invoice_number!;
-  const emailSent = await sendOrReport(order.id, "send_invoice", `Faktura ${number} je opravená`, async () => {
-    // Fakturoid po úpravě vyrábí PDF znovu, hned by mohl vydat staré.
-    await new Promise((r) => setTimeout(r, 2000));
-    await sendInvoiceEmailFor(order, Number(invoiceId), number, `invoice-corrected/${order.id}/${Date.now()}`, true);
-  });
+  const emailSent = await sendOrReport(order.id, "send_invoice", `Faktura ${number} je opravená`, () =>
+    sendInvoiceEmailFor(order, Number(invoiceId), number, `invoice-corrected/${order.id}/${Date.now()}`, true));
   return jsonOk({ status: "invoice_updated", email_sent: emailSent });
 }
 

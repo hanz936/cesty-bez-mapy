@@ -39,10 +39,10 @@ function patchOrder(url: URL, values: Row): Response {
   }
   for (const [column, filter] of url.searchParams) {
     if (column === "select") continue;
-    const [, operator, value] = filter.match(/^(eq|is|isdistinct)\.(.*)$/s) ?? [];
+    const [, operator, value] = filter.match(/^(eq|neq|is|isdistinct)\.(.*)$/s) ?? [];
     if (!operator) throw new Error(`unexpected filter ${column}=${filter}`);
     const current = order[column];
-    const matches = operator === "isdistinct" ? current !== value : operator === "is" ? current === null : current === value;
+    const matches = operator === "isdistinct" || operator === "neq" ? current !== value : operator === "is" ? current === null : current === value;
     if (!matches) return json([]);
   }
   order = { ...order, ...values, updated_at: new Date().toISOString() };
@@ -445,7 +445,7 @@ Deno.test("a change refused by Fakturoid leaves the order as it was", async () =
     resetPersonInvoice({ invoice_error: "starší chyba" });
     fails = { update };
     const body = await editBilling();
-    assertEquals(body.status, "not_updated");
+    assertEquals([body.status, body.updated_at], ["not_updated", order.updated_at]); // další pokus projde ze stejného okna
     assertStringIncludes(body.error, text);
     assertEquals(body.error.includes(String(update)), false); // SEC-07: bez surové odpovědi Fakturoidu
     assertEquals([order.is_company, order.invoice_error], [false, "starší chyba"]);
@@ -459,7 +459,7 @@ Deno.test("an edit with an unknown result says so and saving again fixes it", as
   for (const failure of [{ update: 500 }, { saveDocument: true }]) {
     resetPersonInvoice();
     fails = failure;
-    assertEquals(await editBilling(), { status: "error", error: UNFINISHED });
+    assertEquals(await editBilling(), { status: "error", error: UNFINISHED, updated_at: order.updated_at });
     assertEquals([order.is_company, order.invoice_error], [false, UNFINISHED]);
     assertEquals(logged("update_invoice"), ["failed"]);
     assertEquals(mails.map((m) => m.to), ["alert@example.com"]);
@@ -499,6 +499,35 @@ Deno.test("without an invoice only the order is saved", async () => {
   assertEquals(billingOf(order), ACME);
   assertEquals(order.invoice_error, "Invalid IČO: 1"); // faktura pořád chybí
   assertEquals([documents, contacts.length, mails, logs], [[], 1, [], []]);
+});
+
+Deno.test("a failed save without an invoice changes nothing and leaves no lock", async () => {
+  reset({ ...NOT_INVOICED, invoice_error: "Invalid IČO: 1" });
+  documents = [];
+  fails = { saveDocument: true };
+  assertEquals((await editBilling()).status, "not_updated");
+  assertEquals([order.is_company, order.invoice_error], [false, "Invalid IČO: 1"]);
+});
+
+Deno.test("an invoice left by an unfinished attempt gets the current customer", async () => {
+  resetPersonInvoice({ ...NOT_INVOICED, ...ACME }); // údaje se změnily, až když faktura ve Fakturoidu vznikla
+  const before = { ...documents[0] };
+  assertEquals((await call("retry")).status, "created");
+  assertEquals(documents, [{ ...before, subject_id: 8, ...COMPANY }]);
+  assertEquals(order.fakturoid_invoice_id, "42");
+  assertEquals(events, ["update", "wait 2000", "pdf"]);
+});
+
+Deno.test("sending the invoice again clears only the error it solves", async () => {
+  reset({ status: "completed", invoice_error: "mail refused" });
+  assertEquals((await call("resend_email")).status, "resent");
+  assertEquals(order.invoice_error, null);
+
+  for (const [status, invoice_error] of [["completed", LOCK_NOTE], ["completed", UNFINISHED], ["refunded", "Fakturoid 500: storno"]]) {
+    reset({ status, invoice_error });
+    assertEquals((await call("resend_email")).status, "resent");
+    assertEquals(order.invoice_error, invoice_error);
+  }
 });
 
 Deno.test("the old action that issued a new invoice is gone", async () => {

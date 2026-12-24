@@ -49,15 +49,19 @@ Deno.test("FakturoidClient.getToken — refreshes when within 5 minutes of expir
 });
 
 const TOKEN = { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } };
-const DOCUMENT = { id: 42, number: "2026-0042", custom_id: "ord-1", status: "open", public_html_url: "u" };
-const PAYLOAD = {
+const CUSTOMER = {
   subject_id: 7,
+  client_name: "Jan Novák", client_street: "", client_city: "", client_zip: "", client_country: "CZ",
+  client_registration_no: "", client_vat_no: "",
+};
+// Prázdné údaje může Fakturoid vrátit jako null.
+const DOCUMENT = { id: 42, number: "2026-0042", custom_id: "ord-1", status: "open", public_html_url: "u", ...CUSTOMER, client_vat_no: null };
+const PAYLOAD = {
+  ...CUSTOMER,
   custom_id: "ord-1",
   lines: [{ name: "Item", quantity: 1, unit_price: "499", vat_rate: 0 }],
   currency: "CZK", language: "cz", payment_method: "card",
   issued_on: "2026-05-16", due_on: "2026-05-16",
-  client_name: "Jan Novák", client_street: "", client_city: "", client_zip: "", client_country: "CZ",
-  client_registration_no: "", client_vat_no: "",
 };
 const methods = (calls: FetchCall[]) => calls.map((c) => c.init?.method);
 
@@ -264,7 +268,7 @@ Deno.test("FakturoidClient.updateInvoice — PATCHes only the given fields", asy
     client_name: "Acme s.r.o.", client_street: "Ulice 1", client_city: "Praha", client_zip: "11000", client_country: "CZ",
     client_registration_no: "27082440", client_vat_no: "",
   };
-  assertEquals((await new FakturoidClient(CFG, fn).updateInvoice("42", change)).subject_id, 9);
+  assertEquals((await new FakturoidClient(CFG, fn).updateInvoice("42", change, 0)).subject_id, 9);
   assertEquals(calls[1].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices/42.json");
   assertEquals(calls[1].init?.method, "PATCH");
   assertEquals(JSON.parse(calls[1].init!.body as string), change);
