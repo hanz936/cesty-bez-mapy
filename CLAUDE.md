@@ -88,7 +88,7 @@ npm run lint     # ESLint
 
 ```env
 VITE_SUPABASE_URL=https://xxx.supabase.co
-VITE_SUPABASE_ANON_KEY=anon_key
+VITE_SUPABASE_ANON_KEY=sb_publishable_xxx  # publishable klíč, název zůstal z doby anon klíče
 VITE_STRIPE_PUBLISHABLE_KEY=pk_test_xxx
 VITE_APP_ENV=development
 VITE_DEBUG=true
