@@ -94,6 +94,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     if (found && req.method === "PATCH") {
       if (fails.update === 403) return json({ error: "document_locked", error_description: "Document first needs to be unlocked" }, 403);
       if (fails.update === 422) return json({ errors: { client_vat_no: ["bad"] } }, 422);
+      if (fails.update === 402) return json({ error: "blocked_account" }, 402);
       events.push("update");
       Object.assign(found, await req.json());
       if (fails.update) return json({}, fails.update); // změna prošla, odpověď se ztratila
@@ -218,7 +219,7 @@ Deno.test("a full refund gets a paid storno with the customer of the original in
 Deno.test("two storno requests at once issue one document", async () => {
   reset();
   const statuses = (await Promise.all([call("storno_invoice"), call("storno_invoice")])).map((r) => r.status);
-  assertEquals(statuses.sort(), ["busy", "stornoed"]);
+  assertEquals(statuses.sort(), ["already_stornoed", "stornoed"]);
   assertEquals(created.length, 1);
   assertEquals(mails.length, 1);
 });
@@ -286,10 +287,10 @@ Deno.test("a payment that was not refunded in full gets no storno", async () => 
   assertEquals(created, []);
   assertEquals(order.invoice_error, "starší chyba");
 
-  reset({ invoice_error: LOCK_NOTE }); // převzatý prošlý zámek se uvolní, nevrátí se
+  reset({ invoice_error: LOCK_NOTE }); // převzatý prošlý zámek se uvolní, ale zůstane po něm varování
   refunded = false;
   assertEquals((await call("storno_invoice")).status, "not_refunded");
-  assertEquals(order.invoice_error, null);
+  assertEquals(order.invoice_error, UNFINISHED);
 });
 
 Deno.test("a failed storno is visible on the order and can be tried again", async () => {
@@ -318,10 +319,14 @@ Deno.test("a lock left by a crashed run expires after ten minutes", async () => 
   reset({ invoice_error: LOCK_NOTE, updated_at: minutesAgo(9) });
   assertEquals((await call("storno_invoice")).status, "busy");
   assertEquals(created, []);
+  // Storno z webhooku nikdo další nezopakuje, proto se o něm admin musí dozvědět.
+  assertEquals(events.filter((e) => e === "wait 5000").length, 11);
+  assertEquals(logged("create_storno"), ["failed"]);
+  assertEquals(mails.map((m) => m.to), ["alert@example.com"]);
 
   reset({ invoice_error: LOCK_NOTE, updated_at: minutesAgo(11) });
   const statuses = (await Promise.all([call("storno_invoice"), call("storno_invoice")])).map((r) => r.status);
-  assertEquals(statuses.sort(), ["busy", "stornoed"]);
+  assertEquals(statuses.sort(), ["already_stornoed", "stornoed"]);
   assertEquals(created.length, 1);
 });
 
@@ -431,17 +436,64 @@ Deno.test("an invoice with a storno cannot be edited", async () => {
   assertEquals([order.is_company, events], [false, []]);
 });
 
-Deno.test("a billing edit and a storno at once never mix", async () => {
-  resetPersonInvoice({ status: "refunded" });
-  const [edit, storno] = await Promise.all([editBilling(), call("storno_invoice")]);
-  const won = edit.status === "invoice_updated";
-  assertEquals([edit.status, storno.status], won ? ["invoice_updated", "busy"] : ["busy", "stornoed"]);
-  assertEquals(order.is_company, won);
-  assertEquals(documents.length, won ? 1 : 2);
+Deno.test("a refund during a billing edit still gets its storno, with the corrected customer", async () => {
+  resetPersonInvoice();
+  const edit = editBilling();
+  while (order.invoice_error !== LOCK_NOTE) await Promise.resolve();
+  order = { ...order, status: "refunded" }; // webhook
+  assertEquals((await call("storno_invoice")).status, "stornoed");
+  assertEquals((await edit).status, "invoice_updated");
+  assertEquals([order.fakturoid_storno_id, order.company_ico, order.invoice_error], ["101", "27082440", null]);
+  assertEquals(created[0].client_registration_no, "27082440");
+});
+
+Deno.test("a storno after an unfinished edit takes the customer from the invoice to the order", async () => {
+  const PERSONAL = Object.fromEntries(Object.keys(ACME).map((key) => [key, key === "is_company" ? false : null]));
+  for (
+    const [inOrder, onInvoice, expected] of [
+      [PERSONAL, COMPANY, ACME],
+      [ACME, PERSON, PERSONAL],
+      [PERSONAL, { ...COMPANY, client_street: null, client_vat_no: null }, { ...ACME, billing_street: "", company_dic: null }],
+    ]
+  ) {
+    resetPersonInvoice({ status: "refunded", invoice_error: UNFINISHED, ...inOrder });
+    Object.assign(documents[0], onInvoice);
+    assertEquals((await call("storno_invoice")).status, "stornoed");
+    assertEquals(billingOf(order), expected);
+  }
+
+  // Bez nedokončené úpravy platí objednávka: na starší faktuře mohla firma chybět.
+  resetPersonInvoice({ status: "refunded", ...ACME });
+  assertEquals((await call("storno_invoice")).status, "stornoed");
+  assertEquals(billingOf(order), ACME);
+});
+
+Deno.test("the warning of a crashed run stays until the edit is really done", async () => {
+  resetPersonInvoice({ invoice_error: LOCK_NOTE }); // předchozí běh spadl, faktura už může být změněná
+  fails = { log: true };
+  assertEquals((await editBilling()).status, "not_updated");
+  assertEquals(order.invoice_error, UNFINISHED);
+  fails = {};
+  assertEquals((await editBilling()).status, "invoice_updated");
+  assertEquals(order.invoice_error, null);
+});
+
+Deno.test("only an admin may change anything", async () => {
+  for (const action of ["create", "resend_email", "storno_invoice", "update_billing"]) {
+    resetPersonInvoice();
+    const before = { ...order };
+    const req = new Request("http://localhost/create-invoice", {
+      method: "POST",
+      body: JSON.stringify({ order_id: ORDER, action, billing: ACME, updated_at: order.updated_at }),
+    });
+    const customer = { ...ctx, authMode: "user", supabase: { rpc: () => Promise.resolve({ data: false }) } };
+    assertEquals((await handleCreateInvoice(req, customer)).status, 403);
+    assertEquals([order, documents.length, mails], [before, 1, []]);
+  }
 });
 
 Deno.test("a change refused by Fakturoid leaves the order as it was", async () => {
-  for (const [update, text] of [[403, "zamčená"], [422, "odmítl"]] as const) {
+  for (const [update, text] of [[403, "zamčená"], [422, "IČO"], [402, "stav účtu"]] as const) {
     resetPersonInvoice({ invoice_error: "starší chyba" });
     fails = { update };
     const body = await editBilling();
@@ -484,6 +536,7 @@ Deno.test("a corrected invoice stays corrected when its e-mail fails", async () 
   assertEquals([order.company_ico, order.invoice_error], ["27082440", null]);
   assertEquals(logged("send_invoice"), ["failed"]);
   assertEquals(mails.map((m) => m.to), ["alert@example.com"]);
+  assertStringIncludes(mails[0].html, "Znovu poslat email"); // tlačítko v adminu
 });
 
 Deno.test("a billing edit keeps the error of a storno that is still missing", async () => {

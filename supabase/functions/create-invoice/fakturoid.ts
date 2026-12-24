@@ -22,6 +22,11 @@ type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const RETRY_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 
+const CUSTOMER_FIELDS = [
+  "subject_id", "client_name", "client_street", "client_city", "client_zip", "client_country",
+  "client_registration_no", "client_vat_no",
+] as const;
+
 /** Fakturoid požadavek odmítl, opakovat ho nemá smysl. */
 export class RejectedError extends Error {}
 
@@ -167,15 +172,13 @@ export class FakturoidClient {
   }
 
   findOrCreateInvoice(payload: FakturoidInvoicePayload): Promise<FakturoidInvoiceResponse> {
-    const {
-      subject_id, client_name, client_street, client_city, client_zip, client_country, client_registration_no, client_vat_no,
-    } = payload;
-    const customer = {
-      subject_id, client_name, client_street, client_city, client_zip, client_country, client_registration_no, client_vat_no,
-    };
+    const customer = Object.fromEntries(CUSTOMER_FIELDS.map((key) => [key, payload[key]])) as Pick<
+      FakturoidInvoicePayload,
+      typeof CUSTOMER_FIELDS[number]
+    >;
     // Doklad z nedokončeného pokusu mohl vzniknout ještě se starými údaji odběratele.
     return this.#findOrCreate<FakturoidInvoiceResponse>("invoices", payload.custom_id, { invoice: payload }, (existing) =>
-      (Object.keys(customer) as (keyof typeof customer)[]).every((key) => (existing[key] ?? "") === (customer[key] ?? ""))
+      CUSTOMER_FIELDS.every((key) => (existing[key] ?? "") === (customer[key] ?? ""))
         ? existing
         : this.updateInvoice(String(existing.id), customer));
   }
@@ -205,17 +208,6 @@ export class FakturoidClient {
       {
         method: "POST",
         body: JSON.stringify({ paid_on: paidOn, mark_document_as_paid: true, send_thank_you_email: false }),
-      },
-      false,
-    );
-  }
-
-  async sendInvoiceEmail(invoiceId: number, email: string): Promise<void> {
-    await this.#request<void>(
-      `/invoices/${invoiceId}/message.json`,
-      {
-        method: "POST",
-        body: JSON.stringify({ email, subject: "Faktura", message: "Faktura v příloze." }),
       },
       false,
     );

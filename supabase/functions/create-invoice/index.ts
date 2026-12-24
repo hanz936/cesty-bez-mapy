@@ -24,7 +24,7 @@ import Stripe from "https://esm.sh/stripe@22.2.0?target=denonext";
 import { type QueryData, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { FakturoidClient, RejectedError, type TokenPersister } from "./fakturoid.ts";
 import {
-  mapOrderToClient, mapOrderToInvoice, mapOrderToStornoInvoice, mapOrderToSubject, todayIso,
+  mapClientToBilling, mapOrderToClient, mapOrderToInvoice, mapOrderToStornoInvoice, mapOrderToSubject, todayIso,
 } from "./mapping.ts";
 import { parseBilling } from "./billing.ts";
 import { isValidIco } from "./ares.ts";
@@ -167,8 +167,9 @@ async function lockOrder(
   return data.length > 0 ? toOrderRow(data[0]) : null;
 }
 
-/** Text v invoice_error před zamčením, k vrácení, když se nic nezměnilo. */
-const previousError = (order: OrderRow) => order.invoice_error === LOCK_NOTE ? null : order.invoice_error;
+/** Text v invoice_error před zamčením, k vrácení, když se nic nezměnilo. Zámek po spadlém běhu znamená, že
+ *  faktura a objednávka možná nesouhlasí. */
+const previousError = (order: OrderRow) => order.invoice_error === LOCK_NOTE ? UNFINISHED_NOTE : order.invoice_error;
 
 const busy = () => jsonOk({ status: "busy", error: "Doklad se právě zpracovává, zkuste to za chvíli." });
 
@@ -260,14 +261,14 @@ async function sendStornoInvoiceEmailFor(
 }
 
 /** Hotový doklad platí, i když e-mail zákazníkovi neodejde. Selhání se jen ohlásí. */
-async function sendOrReport(orderId: string, action: string, done: string, send: () => Promise<void>): Promise<boolean> {
+async function sendOrReport(orderId: string, action: string, alert: string, send: () => Promise<void>): Promise<boolean> {
   try {
     await send();
     return true;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await logIntegration(orderId, action, false, msg);
-    await sendAlertEmail(orderId, action, `${done}, ale e-mail zákazníkovi neodešel. Pošlete ji z Fakturoidu. (${msg})`);
+    await sendAlertEmail(orderId, action, `${alert} (${msg})`);
     logError(`${action}_failed`, { order_id: orderId, message: msg });
     return false;
   }
@@ -337,7 +338,9 @@ async function actionResendEmail(orderId: string): Promise<Response> {
   }
 }
 
-async function actionStornoInvoice(orderId: string): Promise<Response> {
+const STORNO_ATTEMPTS = 12; // po 5 s, dohromady necelá minuta
+
+async function actionStornoInvoice(orderId: string, attempt = 1): Promise<Response> {
   const { order: loaded, items } = await loadOrderWithItems(orderId);
   if (!loaded.fakturoid_invoice_id || !loaded.fakturoid_invoice_number) {
     return jsonOk({ status: "no_invoice" });
@@ -346,7 +349,17 @@ async function actionStornoInvoice(orderId: string): Promise<Response> {
     return jsonOk({ status: "already_stornoed", storno_id: loaded.fakturoid_storno_id });
   }
   const order = await lockOrder(loaded, "fakturoid_storno_id");
-  if (!order) return busy();
+  if (!order) {
+    // Peníze se můžou vrátit právě během úpravy údajů a webhook už se podruhé neozve.
+    if (attempt < STORNO_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 5000));
+      return actionStornoInvoice(orderId, attempt + 1);
+    }
+    const msg = "Storno se nevystavilo, objednávku blokovala jiná akce. Vystavte ho v adminu na záložce Fakturace.";
+    await logIntegration(orderId, "create_storno", false, msg);
+    await sendAlertEmail(orderId, "create_storno", msg);
+    return busy();
+  }
   let storno: FakturoidInvoiceResponse;
   try {
     // Stav „refunded“ má objednávka i po částečném vrácení nebo ruční změně v adminu.
@@ -358,6 +371,8 @@ async function actionStornoInvoice(orderId: string): Promise<Response> {
     storno = await fakturoid.findOrCreateInvoice(mapOrderToStornoInvoice(order, items, original));
     await recordPaymentOn(orderId, storno);
     await saveOrder(orderId, {
+      // Po stornu už údaje opravit nejde, po nedokončené úpravě proto platí odběratel z faktury.
+      ...(previousError(loaded) === UNFINISHED_NOTE && mapClientToBilling(original)),
       fakturoid_storno_id: String(storno.id),
       fakturoid_storno_number: storno.number,
     });
@@ -370,8 +385,12 @@ async function actionStornoInvoice(orderId: string): Promise<Response> {
     logError("create_storno_failed", { order_id: orderId, message: msg });
     return jsonOk(clientFail("error"));
   }
-  await sendOrReport(orderId, "send_storno", `Storno faktura ${storno.number} je vystavená`, () =>
-    sendStornoInvoiceEmailFor(order, storno.id, storno.number, order.fakturoid_invoice_number!));
+  await sendOrReport(
+    orderId,
+    "send_storno",
+    `Storno faktura ${storno.number} je vystavená, ale e-mail zákazníkovi neodešel. Pošlete ji z Fakturoidu.`,
+    () => sendStornoInvoiceEmailFor(order, storno.id, storno.number, order.fakturoid_invoice_number!),
+  );
   return jsonOk({ status: "stornoed", storno_id: storno.id });
 }
 
@@ -391,6 +410,7 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
   const order = await lockOrder(loaded, invoiceId ? "fakturoid_storno_id" : "fakturoid_invoice_id", true);
   if (!order) return busy();
   const previous = previousError(loaded);
+  const unsolved = previous === UNFINISHED_NOTE ? null : previous; // co po povedené úpravě zůstane
   const corrected = { ...order, ...billing };
   let logId: string | null = null;
   const finishLog = async (values: Database["public"]["Tables"]["integration_logs"]["Update"]) => {
@@ -399,7 +419,7 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
   };
   try {
     if (!invoiceId) {
-      await saveOrder(order.id, { ...billing, invoice_error: previous });
+      await saveOrder(order.id, { ...billing, invoice_error: unsolved });
       return jsonOk({ status: "billing_saved" });
     }
     const before = await fakturoid.getInvoice(invoiceId);
@@ -414,8 +434,7 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
 
     const after = await fakturoid.updateInvoice(invoiceId, { subject_id: subject.id, ...mapOrderToClient(corrected) });
     // U vrácené objednávky může text hlásit chybějící storno, to oprava nevyřešila.
-    const keep = order.status === "refunded" && previous !== UNFINISHED_NOTE;
-    await saveOrder(order.id, { ...billing, invoice_error: keep ? previous : null });
+    await saveOrder(order.id, { ...billing, invoice_error: order.status === "refunded" ? unsolved : null });
     await finishLog({ status: "success", metadata: { ...metadata, after } as unknown as Json });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -435,17 +454,22 @@ async function actionUpdateBilling(body: CreateInvoiceRequest, admin: CreateInvo
     }
     await sendAlertEmail(order.id, "update_invoice", unchanged ? msg : `${UNFINISHED_NOTE} (${msg})`);
     if (!unchanged) return failed("error", UNFINISHED_NOTE);
+    if (!(e instanceof RejectedError)) return failed("not_updated", "Úprava se nepovedla, nic se nezměnilo. Zkuste to znovu.");
     return failed(
       "not_updated",
-      e instanceof RejectedError
+      msg.startsWith("Fakturoid 422")
         ? "Fakturoid údaje odmítl, nic se nezměnilo. Zkontrolujte IČO, DIČ a adresu."
-        : "Úprava se nepovedla, nic se nezměnilo. Zkuste to znovu.",
+        : "Fakturoid změnu nepovolil, nic se nezměnilo. Zkontrolujte tam, že faktura existuje, limit kontaktů a stav účtu.",
     );
   }
 
   const number = order.fakturoid_invoice_number!;
-  const emailSent = await sendOrReport(order.id, "send_invoice", `Faktura ${number} je opravená`, () =>
-    sendInvoiceEmailFor(order, Number(invoiceId), number, `invoice-corrected/${order.id}/${Date.now()}`, true));
+  const emailSent = await sendOrReport(
+    order.id,
+    "send_invoice",
+    `Faktura ${number} je opravená, ale e-mail zákazníkovi neodešel. Pošlete ji v adminu tlačítkem „Znovu poslat email“.`,
+    () => sendInvoiceEmailFor(order, Number(invoiceId), number, `invoice-corrected/${order.id}/${Date.now()}`, true),
+  );
   return jsonOk({ status: "invoice_updated", email_sent: emailSent });
 }
 

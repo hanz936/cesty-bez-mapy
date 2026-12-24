@@ -70,11 +70,6 @@ export interface FakturoidToken {
   token_type: string;
 }
 
-export interface FakturoidError {
-  errors?: Record<string, string[]>;
-  message?: string;
-}
-
 export type FakturoidAction = 'create' | 'retry' | 'resend_email' | 'storno_invoice' | 'update_billing';
 
 export interface CreateInvoiceRequest {

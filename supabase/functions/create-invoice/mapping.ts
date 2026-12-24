@@ -1,6 +1,6 @@
 // mapping.ts
 import type {
-  FakturoidClientFields, FakturoidInvoicePayload, FakturoidInvoiceResponse, FakturoidSubjectPayload,
+  BillingFields, FakturoidClientFields, FakturoidInvoicePayload, FakturoidInvoiceResponse, FakturoidSubjectPayload,
   OrderRow, OrderItemRow,
 } from "./types.ts";
 
@@ -54,6 +54,21 @@ export function mapOrderToClient(order: OrderRow): FakturoidClientFields {
     client_country: "CZ",
     client_registration_no: "",
     client_vat_no: "",
+  };
+}
+
+/** Opak mapOrderToClient. Prázdný text místo null, protože firma musí mít v orders vyplněnou adresu. */
+export function mapClientToBilling(client: FakturoidClientFields): BillingFields {
+  const is_company = !!client.client_registration_no;
+  const text = (value: string | null) => is_company ? value ?? "" : null;
+  return {
+    is_company,
+    company_name: text(client.client_name),
+    company_ico: text(client.client_registration_no),
+    company_dic: text(client.client_vat_no) || null,
+    billing_street: text(client.client_street),
+    billing_city: text(client.client_city),
+    billing_zip: text(client.client_zip),
   };
 }
 
