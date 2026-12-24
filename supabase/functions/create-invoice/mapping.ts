@@ -34,7 +34,7 @@ export function mapOrderToSubject(order: OrderRow): FakturoidSubjectPayload {
 
 /** Odběratel přímo na faktuře. Vždy všechna pole, i prázdná, aby se nedoplnila z kontaktu,
  *  který může nést starší údaje. */
-function mapOrderToClient(order: OrderRow): FakturoidClientFields {
+export function mapOrderToClient(order: OrderRow): FakturoidClientFields {
   if (order.is_company) {
     return {
       client_name: order.company_name!,

@@ -1,5 +1,5 @@
 import type {
-  FakturoidInvoicePayload, FakturoidInvoiceResponse,
+  FakturoidClientFields, FakturoidInvoicePayload, FakturoidInvoiceResponse,
   FakturoidSubjectPayload, FakturoidSubjectResponse, FakturoidToken,
 } from "./types.ts";
 
@@ -23,7 +23,7 @@ const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const RETRY_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 /** Fakturoid požadavek odmítl, opakovat ho nemá smysl. */
-class RejectedError extends Error {}
+export class RejectedError extends Error {}
 
 interface CachedToken {
   token: string;
@@ -173,6 +173,14 @@ export class FakturoidClient {
     return this.#request(`/invoices/${invoiceId}.json`, { method: "GET" });
   }
 
+  /** Opraví odběratele na vystaveném dokladu. Číslo, položky a částky zůstanou. */
+  updateInvoice(
+    invoiceId: string,
+    change: { subject_id: number } & FakturoidClientFields,
+  ): Promise<FakturoidInvoiceResponse> {
+    return this.#request(`/invoices/${invoiceId}.json`, { method: "PATCH", body: JSON.stringify(change) });
+  }
+
   async recordPayment(invoiceId: number, paidOn: string): Promise<void> {
     await this.#request<void>(
       `/invoices/${invoiceId}/payments.json`,
@@ -182,33 +190,6 @@ export class FakturoidClient {
       },
       false,
     );
-  }
-
-  async cancelInvoice(invoiceId: number): Promise<void> {
-    // Direct fetch: Fakturoid returns 422 on neplátce-DPH accounts because
-    // `cancelled` status is plátce-only. Intercept that case with a clearer error
-    // instead of leaking the raw "Fakturoid 422: ..." string through #request.
-    const token = await this.getToken();
-    const res = await this.#fetch(
-      `https://app.fakturoid.cz/api/v3/accounts/${this.#cfg.slug}/invoices/${invoiceId}/fire.json?event=cancel`,
-      {
-        method: "POST",
-        headers: {
-          "User-Agent": this.#cfg.userAgent,
-          "Content-Type": "application/json",
-          "Accept": "application/json",
-          "Authorization": `Bearer ${token}`,
-        },
-      },
-    );
-    if (res.ok) return;
-    if (res.status === 422) {
-      throw new Error(
-        "Fakturoid: nelze stornovat fakturu na účtu neplátce DPH. Použijte refund workflow (vystaví storno fakturu) nebo upravte fakturu ručně ve Fakturoid UI.",
-      );
-    }
-    const body = await res.text();
-    throw new Error(`Fakturoid ${res.status}: ${body}`);
   }
 
   async sendInvoiceEmail(invoiceId: number, email: string): Promise<void> {

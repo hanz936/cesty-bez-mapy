@@ -24,15 +24,17 @@ let created: Row[]; // co přišlo na POST /invoices.json
 let payments: { id: number; body: Row }[];
 let mails: Row[];
 let logs: Row[];
-let fails: { create?: boolean; saveDocument?: boolean; mail?: string };
+let events: string[]; // pořadí úpravy faktury, čekání a stažení PDF
+let fails: { create?: boolean; saveDocument?: boolean; mail?: string; update?: number; log?: boolean };
 let refunded: boolean; // vrácená celá částka podle Stripe
+let beforeLock: () => void; // co se stane mezi načtením objednávky a zámkem
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 /** PATCH /orders jako v PostgREST: podmínky a zápis proběhnou najednou. */
 function patchOrder(url: URL, values: Row): Response {
-  if (fails.saveDocument && ("fakturoid_storno_id" in values || "fakturoid_invoice_id" in values)) {
+  if (fails.saveDocument && ["fakturoid_storno_id", "fakturoid_invoice_id", "is_company"].some((key) => key in values)) {
     return json({ message: "database is down" }, 500);
   }
   for (const [column, filter] of url.searchParams) {
@@ -62,7 +64,10 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
   }
   if (url.host === "app.fakturoid.cz") {
     if (path.endsWith("/oauth/token")) return json({ access_token: "tok", expires_in: 7200, token_type: "Bearer" });
-    if (path.endsWith("/download.pdf")) return new Response(new Uint8Array([37, 80, 68, 70]));
+    if (path.endsWith("/download.pdf")) {
+      events.push("pdf");
+      return new Response(new Uint8Array([37, 80, 68, 70]));
+    }
     if (path.endsWith("/subjects.json") && req.method === "GET") {
       return json(contacts.filter((c) => c.custom_id === url.searchParams.get("custom_id")));
     }
@@ -86,13 +91,28 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
       return json(documents.at(-1), 201);
     }
     const found = documents.find((d) => path.endsWith(`/invoices/${d.id}.json`));
+    if (found && req.method === "PATCH") {
+      if (fails.update === 403) return json({ error: "document_locked", error_description: "Document first needs to be unlocked" }, 403);
+      if (fails.update === 422) return json({ errors: { client_vat_no: ["bad"] } }, 422);
+      events.push("update");
+      Object.assign(found, await req.json());
+      if (fails.update) return json({}, fails.update); // změna prošla, odpověď se ztratila
+    }
     return found ? json(found) : json({}, 404);
   }
   if (path.endsWith("/orders")) return req.method === "PATCH" ? patchOrder(url, await req.json()) : json(order);
   if (path.endsWith("/order_items")) {
+    beforeLock();
     return json([{ product_id: "p-1", quantity: 2, price_at_purchase: 499, vat_rate_at_purchase: 21, products: { title: "Průvodce" } }]);
   }
-  if (path.endsWith("/integration_logs")) logs.push(await req.json());
+  if (path.endsWith("/integration_logs")) {
+    if (fails.log) return json({ message: "log is down" }, 500);
+    if (req.method === "PATCH") {
+      return json(Object.assign(logs.find((l) => `eq.${l.id}` === url.searchParams.get("id"))!, await req.json()));
+    }
+    logs.push({ id: crypto.randomUUID(), ...await req.json() });
+    return json(logs.at(-1), 201);
+  }
   return json(req.headers.get("accept")?.includes("vnd.pgrst.object") ? null : []);
 }
 
@@ -109,9 +129,17 @@ for (
   })
 ) Deno.env.set(key, value);
 globalThis.fetch = fakeFetch;
+const realSetTimeout = globalThis.setTimeout;
+// Čekání ve funkci se jen zapíše a proběhne hned.
+// deno-lint-ignore no-explicit-any
+(globalThis as any).setTimeout = (fn: () => void, ms = 0) => {
+  events?.push(`wait ${ms}`);
+  return realSetTimeout(fn, 0);
+};
 const { handleCreateInvoice } = await import("./index.ts");
 const ctx = {
   authMode: "secret",
+  userClaims: { id: "admin-1", email: "admin@example.com" },
   supabaseAdmin: createClient("http://supabase.test", "fake", { auth: { persistSession: false } }),
 };
 
@@ -147,19 +175,30 @@ function reset(overrides: Row = {}) {
   payments = [];
   mails = [];
   logs = [];
+  events = [];
   fails = {};
   refunded = true;
+  beforeLock = () => {};
 }
 
-async function call(action: string): Promise<Row> {
+async function call(action: string, extra: Row = {}): Promise<Row> {
   const req = new Request("http://localhost/create-invoice", {
     method: "POST",
-    body: JSON.stringify({ order_id: ORDER, action }),
+    body: JSON.stringify({ order_id: ORDER, action, ...extra }),
   });
   return await (await handleCreateInvoice(req, ctx)).json();
 }
 
 const NOT_INVOICED = { status: "completed", fakturoid_invoice_id: null, fakturoid_invoice_number: null, fakturoid_invoice_url: null };
+const ACME = {
+  is_company: true,
+  company_name: "Acme s.r.o.",
+  company_ico: "27082440",
+  company_dic: "CZ27082440",
+  billing_street: "Václavské nám. 1",
+  billing_city: "Praha",
+  billing_zip: "11000",
+};
 const logged = (action: string) => logs.filter((l) => l.action === action).map((l) => l.status);
 
 Deno.test("a full refund gets a paid storno with the customer of the original invoice", async () => {
@@ -195,17 +234,7 @@ Deno.test("two invoice requests at once issue one document", async () => {
 });
 
 Deno.test("a company order on a known e-mail is invoiced to the company", async () => {
-  const company = {
-    ...NOT_INVOICED,
-    is_company: true,
-    company_name: "Acme s.r.o.",
-    company_ico: "27082440",
-    company_dic: "CZ27082440",
-    billing_street: "Václavské nám. 1",
-    billing_city: "Praha",
-    billing_zip: "11000",
-  };
-  reset(company);
+  reset({ ...NOT_INVOICED, ...ACME });
   const invoiced = async (values: Row) => {
     order = { ...order, ...NOT_INVOICED, ...values };
     documents = [];
@@ -294,4 +323,189 @@ Deno.test("a lock left by a crashed run expires after ten minutes", async () => 
   const statuses = (await Promise.all([call("storno_invoice"), call("storno_invoice")])).map((r) => r.status);
   assertEquals(statuses.sort(), ["busy", "stornoed"]);
   assertEquals(created.length, 1);
+});
+
+const PERSON = {
+  client_name: "Jana",
+  client_street: "",
+  client_city: "",
+  client_zip: "",
+  client_country: "CZ",
+  client_registration_no: "",
+  client_vat_no: "",
+};
+const UNFINISHED = "Úprava faktury možná nedoběhla. Uložte fakturační údaje znovu.";
+const editBilling = (billing: unknown = ACME, updated_at = order.updated_at) => call("update_billing", { billing, updated_at });
+const billingOf = (row: Row) => Object.fromEntries(Object.keys(ACME).map((key) => [key, row[key]]));
+
+/** Zaplacená faktura na osobu, na kterou chce zákazník doplnit firmu. */
+function resetPersonInvoice(overrides: Row = {}) {
+  reset({ status: "completed", ...overrides });
+  documents = [{ id: 42, number: "FA-42", custom_id: ORDER, subject_id: 7, status: "paid", lines: ["2× Průvodce"], ...PERSON }];
+}
+
+Deno.test("a billing edit corrects the same invoice and sends it again", async () => {
+  resetPersonInvoice();
+  const before = { ...documents[0] };
+  assertEquals(await editBilling(), { status: "invoice_updated", email_sent: true });
+  assertEquals(documents, [{ ...before, subject_id: 8, ...COMPANY }]); // jen odběratel, číslo i položky zůstaly
+  assertEquals(contacts[1].custom_id, "customer@example.com:27082440");
+  assertEquals(billingOf(order), ACME);
+  assertEquals(order.fakturoid_invoice_id, "42");
+  assertEquals(order.invoice_error, null);
+  assertEquals(events, ["update", "wait 2000", "pdf"]); // hned po úpravě může Fakturoid vydat staré PDF
+
+  assertEquals(mails.map((m) => m.subject), ["Opravená faktura FA-42"]);
+  assertStringIncludes(mails[0].html, "nahrazuje předchozí verzi");
+  assertEquals(mails[0].attachments[0].filename, "faktura-FA-42-opravena.pdf");
+
+  const [log] = logs;
+  assertEquals([log.action, log.status], ["update_invoice", "success"]);
+  assertEquals(log.metadata, {
+    order_id: ORDER,
+    changed_by: { id: "admin-1", email: "admin@example.com" },
+    before,
+    after: documents[0],
+  });
+});
+
+Deno.test("a company changed to a person leaves no company details behind", async () => {
+  reset({ status: "completed", ...ACME });
+  assertEquals((await editBilling({ ...ACME, is_company: false })).status, "invoice_updated");
+  assertEquals(Object.fromEntries(Object.keys(PERSON).map((key) => [key, documents[0][key]])), PERSON);
+  assertEquals(documents[0].subject_id, 7);
+  assertEquals(billingOf(order), {
+    is_company: false,
+    company_name: null,
+    company_ico: null,
+    company_dic: null,
+    billing_street: null,
+    billing_city: null,
+    billing_zip: null,
+  });
+});
+
+Deno.test("wrong billing details change nothing", async () => {
+  for (
+    const billing of [
+      undefined,
+      null,
+      "text",
+      {},
+      { ...ACME, is_company: "true" },
+      { ...ACME, company_name: " " },
+      { ...ACME, billing_zip: null },
+      { ...ACME, company_ico: "27082441" },
+      { ...ACME, company_dic: 27082440 },
+      { ...ACME, billing_city: "x".repeat(201) },
+    ]
+  ) {
+    resetPersonInvoice();
+    const before = { ...order };
+    const body = await call("update_billing", { billing, updated_at: order.updated_at });
+    assertEquals([body.status, typeof body.error], ["invalid", "string"], JSON.stringify(billing));
+    assertEquals([order, events, logs], [before, [], []]);
+  }
+});
+
+Deno.test("billing details are trimmed and VAT number is optional", async () => {
+  resetPersonInvoice();
+  await editBilling({ ...ACME, company_name: " Acme s.r.o. ", company_dic: "" });
+  assertEquals([order.company_name, order.company_dic], ["Acme s.r.o.", null]);
+  assertEquals([documents[0].client_name, documents[0].client_vat_no], ["Acme s.r.o.", ""]);
+});
+
+Deno.test("an order changed since the dialog was opened is not overwritten", async () => {
+  resetPersonInvoice();
+  assertEquals((await editBilling(ACME, "2026-11-30T10:00:00+00:00")).status, "changed");
+  assertEquals([order.is_company, events], [false, []]);
+
+  beforeLock = () => order = { ...order, updated_at: "2026-12-01T10:00:01+00:00" };
+  assertEquals((await editBilling()).status, "busy");
+  assertEquals([order.is_company, order.invoice_error, events], [false, null, []]);
+});
+
+Deno.test("an invoice with a storno cannot be edited", async () => {
+  resetPersonInvoice({ fakturoid_storno_id: "101" });
+  assertEquals((await editBilling()).status, "has_storno");
+  assertEquals([order.is_company, events], [false, []]);
+});
+
+Deno.test("a billing edit and a storno at once never mix", async () => {
+  resetPersonInvoice({ status: "refunded" });
+  const [edit, storno] = await Promise.all([editBilling(), call("storno_invoice")]);
+  const won = edit.status === "invoice_updated";
+  assertEquals([edit.status, storno.status], won ? ["invoice_updated", "busy"] : ["busy", "stornoed"]);
+  assertEquals(order.is_company, won);
+  assertEquals(documents.length, won ? 1 : 2);
+});
+
+Deno.test("a change refused by Fakturoid leaves the order as it was", async () => {
+  for (const [update, text] of [[403, "zamčená"], [422, "odmítl"]] as const) {
+    resetPersonInvoice({ invoice_error: "starší chyba" });
+    fails = { update };
+    const body = await editBilling();
+    assertEquals(body.status, "not_updated");
+    assertStringIncludes(body.error, text);
+    assertEquals(body.error.includes(String(update)), false); // SEC-07: bez surové odpovědi Fakturoidu
+    assertEquals([order.is_company, order.invoice_error], [false, "starší chyba"]);
+    assertEquals(logged("update_invoice"), ["failed"]);
+    assertStringIncludes(logs[0].error_message, String(update));
+    assertEquals(mails.filter((m) => m.to !== "alert@example.com"), []);
+  }
+});
+
+Deno.test("an edit with an unknown result says so and saving again fixes it", async () => {
+  for (const failure of [{ update: 500 }, { saveDocument: true }]) {
+    resetPersonInvoice();
+    fails = failure;
+    assertEquals(await editBilling(), { status: "error", error: UNFINISHED });
+    assertEquals([order.is_company, order.invoice_error], [false, UNFINISHED]);
+    assertEquals(logged("update_invoice"), ["failed"]);
+    assertEquals(mails.map((m) => m.to), ["alert@example.com"]);
+
+    fails = {};
+    assertEquals((await editBilling()).status, "invoice_updated");
+    assertEquals([order.company_ico, documents[0].client_registration_no, order.invoice_error], ["27082440", "27082440", null]);
+  }
+});
+
+Deno.test("nothing is changed when the edit cannot be recorded", async () => {
+  resetPersonInvoice();
+  fails = { log: true };
+  assertEquals((await editBilling()).status, "not_updated");
+  assertEquals([order.is_company, order.invoice_error, events], [false, null, []]);
+});
+
+Deno.test("a corrected invoice stays corrected when its e-mail fails", async () => {
+  resetPersonInvoice();
+  fails = { mail: "Opravená faktura" };
+  assertEquals(await editBilling(), { status: "invoice_updated", email_sent: false });
+  assertEquals([order.company_ico, order.invoice_error], ["27082440", null]);
+  assertEquals(logged("send_invoice"), ["failed"]);
+  assertEquals(mails.map((m) => m.to), ["alert@example.com"]);
+});
+
+Deno.test("a billing edit keeps the error of a storno that is still missing", async () => {
+  resetPersonInvoice({ status: "refunded", invoice_error: "Fakturoid 500: storno" });
+  assertEquals((await editBilling()).status, "invoice_updated");
+  assertEquals(order.invoice_error, "Fakturoid 500: storno");
+});
+
+Deno.test("without an invoice only the order is saved", async () => {
+  reset({ ...NOT_INVOICED, invoice_error: "Invalid IČO: 1" });
+  documents = [];
+  assertEquals(await editBilling(), { status: "billing_saved" });
+  assertEquals(billingOf(order), ACME);
+  assertEquals(order.invoice_error, "Invalid IČO: 1"); // faktura pořád chybí
+  assertEquals([documents, contacts.length, mails, logs], [[], 1, [], []]);
+});
+
+Deno.test("the old action that issued a new invoice is gone", async () => {
+  resetPersonInvoice();
+  const req = new Request("http://localhost/create-invoice", {
+    method: "POST",
+    body: JSON.stringify({ order_id: ORDER, action: "cancel_and_reissue" }),
+  });
+  assertEquals((await handleCreateInvoice(req, ctx)).status, 400);
 });

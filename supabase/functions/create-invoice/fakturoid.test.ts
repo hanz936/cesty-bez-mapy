@@ -257,15 +257,17 @@ Deno.test("FakturoidClient.findOrCreateSubject — creates the contact when look
   assertEquals(JSON.parse(calls[2].init!.body as string).name, "Jan Novák");
 });
 
-Deno.test("FakturoidClient.cancelInvoice — calls /invoices/{id}/fire.json?event=cancel", async () => {
-  const { fn, calls } = makeFakeFetch([
-    { status: 200, body: { access_token: "tok", expires_in: 7200, token_type: "Bearer" } },
-    { status: 200, body: {} },
-  ]);
-  const client = new FakturoidClient(CFG, fn);
-  await client.cancelInvoice(42);
-  assertEquals(calls[1].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices/42/fire.json?event=cancel");
-  assertEquals(calls[1].init?.method, "POST");
+Deno.test("FakturoidClient.updateInvoice — PATCHes only the given fields", async () => {
+  const { fn, calls } = makeFakeFetch([TOKEN, { status: 200, body: { ...DOCUMENT, subject_id: 9 } }]);
+  const change = {
+    subject_id: 9,
+    client_name: "Acme s.r.o.", client_street: "Ulice 1", client_city: "Praha", client_zip: "11000", client_country: "CZ",
+    client_registration_no: "27082440", client_vat_no: "",
+  };
+  assertEquals((await new FakturoidClient(CFG, fn).updateInvoice("42", change)).subject_id, 9);
+  assertEquals(calls[1].url, "https://app.fakturoid.cz/api/v3/accounts/test/invoices/42.json");
+  assertEquals(calls[1].init?.method, "PATCH");
+  assertEquals(JSON.parse(calls[1].init!.body as string), change);
 });
 
 Deno.test("FakturoidClient with persister — loads token from DB on first call", async () => {

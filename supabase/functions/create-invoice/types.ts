@@ -75,14 +75,26 @@ export interface FakturoidError {
   message?: string;
 }
 
-export type FakturoidAction = 'create' | 'retry' | 'resend_email' | 'storno_invoice' | 'cancel_and_reissue';
+export type FakturoidAction = 'create' | 'retry' | 'resend_email' | 'storno_invoice' | 'update_billing';
 
 export interface CreateInvoiceRequest {
   order_id: string;
   action: FakturoidAction;
+  billing?: unknown;           // update_billing: ověří parseBilling
+  updated_at?: string;         // update_billing: verze objednávky, ze které admin vycházel
 }
 
-export interface OrderRow {
+export interface BillingFields {
+  is_company: boolean;
+  company_name: string | null;
+  company_ico: string | null;
+  company_dic: string | null;
+  billing_street: string | null;
+  billing_city: string | null;
+  billing_zip: string | null;
+}
+
+export interface OrderRow extends BillingFields {
   id: string;
   customer_email: string;
   customer_name: string;
@@ -98,13 +110,6 @@ export interface OrderRow {
   invoice_sent_at: string | null;
   invoice_error: string | null;
   updated_at: string;
-  is_company: boolean;
-  company_name: string | null;
-  company_ico: string | null;
-  company_dic: string | null;
-  billing_street: string | null;
-  billing_city: string | null;
-  billing_zip: string | null;
 }
 
 export interface OrderItemRow {
