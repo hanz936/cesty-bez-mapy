@@ -2,10 +2,10 @@ BEGIN;
 SELECT plan(6);
 
 -- Úklid IP adres z rate_limit_counters. Test spouští přímo příkaz uložený v cron.job,
--- takže hlídá to, co v noci opravdu poběží, ne jeho opis.
+-- takže hlídá to, co opravdu poběží, ne jeho opis.
 SELECT is( (SELECT count(*)::int FROM cron.job
-             WHERE jobname = 'purge-rate-limit-counters' AND schedule = '0 4 * * *' AND active),
-           1, 'úklid běží jako jediná aktivní úloha jednou denně' );
+             WHERE jobname = 'purge-rate-limit-counters' AND schedule = '0 * * * *' AND active),
+           1, 'úklid běží jako jediná aktivní úloha každou hodinu' );
 
 INSERT INTO public.rate_limit_counters (bucket, window_start, request_count) VALUES
   ('test:po-dobe',   now() - interval '24 hours 1 second', 1),

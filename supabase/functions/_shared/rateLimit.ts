@@ -12,7 +12,7 @@ import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 export interface RateLimitOptions {
   bucket: string; // e.g. "checkout:1.2.3.4"
   limit: number; // max requests per window
-  windowSeconds: number; // window length in seconds; keep under 24 h, a daily cron purges older rows
+  windowSeconds: number; // window length in seconds; keep under 24 h, an hourly cron purges older rows
 }
 
 // Returns true if the request is ALLOWED, false if it exceeds the limit.
