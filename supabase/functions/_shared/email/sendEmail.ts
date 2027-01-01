@@ -66,7 +66,7 @@ const SUBJECT_BUILDERS: Record<EmailType, (props: any) => string> = {
   'storno-invoice': (p) =>
     `Storno faktura ${p.stornoNumber}`,
   'invoice-corrected': (p) =>
-    `Opravená faktura ${p.newInvoiceNumber}`,
+    `Opravená faktura ${p.invoiceNumber}`,
   'invoice-alert': (p) =>
     `[Fakturoid alert] order ${p.orderId.slice(0, 8)}`,
   'admin-order-notification': (p) =>

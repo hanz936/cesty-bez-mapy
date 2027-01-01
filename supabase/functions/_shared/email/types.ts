@@ -74,13 +74,6 @@ export interface StornoInvoiceProps {
   originalInvoiceNumber: string;
 }
 
-export interface InvoiceCorrectedProps {
-  customerName: string;
-  orderId: string;
-  oldInvoiceNumber: string;
-  newInvoiceNumber: string;
-}
-
 export interface InvoiceAlertProps {
   orderId: string;
   action: string;
@@ -119,7 +112,7 @@ export type PropsForType<T extends EmailType> =
   : T extends 'custom-itinerary-delivered' ? CustomItineraryDeliveredProps
   : T extends 'invoice' ? InvoiceProps
   : T extends 'storno-invoice' ? StornoInvoiceProps
-  : T extends 'invoice-corrected' ? InvoiceCorrectedProps
+  : T extends 'invoice-corrected' ? InvoiceProps
   : T extends 'invoice-alert' ? InvoiceAlertProps
   : T extends 'admin-order-notification' ? AdminOrderNotificationProps
   : T extends 'review-invitation' ? ReviewInvitationProps

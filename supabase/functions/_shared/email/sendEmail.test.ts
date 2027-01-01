@@ -229,14 +229,13 @@ Deno.test("sendEmail renders invoice-corrected template with expected subject", 
     templateProps: {
       customerName: 'Jana Nováková',
       orderId: 'ord-12345',
-      oldInvoiceNumber: '2026-0042',
-      newInvoiceNumber: '2026-0043',
+      invoiceNumber: '2026-0042',
     },
   });
 
   assertEquals(result.messageId, 're_corrected_ok');
   const lastCall = getLastCall();
-  assertEquals(lastCall?.subject, 'Opravená faktura 2026-0043');
+  assertEquals(lastCall?.subject, 'Opravená faktura 2026-0042');
 });
 
 Deno.test("sendEmail forwards attachments to Resend client when provided", async () => {

@@ -11,5 +11,5 @@ Deno.test("clientFail vrací generickou zprávu (žádný surový detail integra
 
 Deno.test("clientFail zachová předaný status key (větvení admin UI)", () => {
   assertEquals(clientFail("error").status, "error");
-  assertEquals(clientFail("cancel_failed").status, "cancel_failed");
+  assertEquals(clientFail("validation_error").status, "validation_error");
 });

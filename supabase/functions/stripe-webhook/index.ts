@@ -41,6 +41,12 @@ const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") as string, {
 // the optional declaration + runtime guard at the call site.
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
+/** Nechá práci doběhnout až po odpovědi Stripe. Bez EdgeRuntime (testy, functions serve) na ni počká. */
+async function inBackground(work: Promise<void>): Promise<void> {
+  if (typeof EdgeRuntime !== "undefined" && EdgeRuntime) EdgeRuntime.waitUntil(work);
+  else await work;
+}
+
 const webhookSecret = Deno.env.get("STRIPE_WEBHOOK_SECRET")!;
 
 // Pomocná funkce pro generování náhodného tokenu
@@ -179,37 +185,38 @@ export async function handleStripeWebhook(req: Request, ctx: StripeWebhookCtx): 
           logWarn("review_invitation_cancel_failed", { order_id: order.id, error: String(cancelError) });
         }
 
+        // Jen e-mail se neposílá dvakrát. Storno na něm nezávisí: e-mail mohl odejít z adminu
+        // ještě před refundem nebo po částečném refundu.
         if (order.refund_email_sent_at) {
           logInfo("refund_email_already_sent", { order_id: order.id });
-          break;
-        }
+        } else {
+          try {
+            const amount = haleruToCzk(charge.amount_refunded);
+            const emailResult = await sendEmail(makeResendClient(), {
+              type: "refund",
+              to: order.customer_email,
+              idempotencyKey: `refund/${charge.id}`,
+              templateProps: {
+                // orders.customer_name je v DB nullable (typ `string | null`);
+                // RefundProps.customerName očekává `string`. Runtime hodnota se
+                // NEMĚNÍ (případný null projde stejně jako dřív s `any`); `as string`
+                // je jen typový most — vocativeFirstName si s prázdnou/null hodnotou poradí.
+                customerName: order.customer_name as string,
+                orderId: order.id,
+                amount,
+              },
+            }, { supabase });
 
-        try {
-          const amount = haleruToCzk(charge.amount_refunded);
-          const emailResult = await sendEmail(makeResendClient(), {
-            type: "refund",
-            to: order.customer_email,
-            idempotencyKey: `refund/${charge.id}`,
-            templateProps: {
-              // orders.customer_name je v DB nullable (typ `string | null`);
-              // RefundProps.customerName očekává `string`. Runtime hodnota se
-              // NEMĚNÍ (případný null projde stejně jako dřív s `any`); `as string`
-              // je jen typový most — vocativeFirstName si s prázdnou/null hodnotou poradí.
-              customerName: order.customer_name as string,
-              orderId: order.id,
-              amount,
-            },
-          }, { supabase });
-
-          await supabase
-            .from("orders")
-            .update({
-              refund_email_sent_at: new Date().toISOString(),
-              refund_email_message_id: emailResult.messageId,
-            })
-            .eq("id", order.id);
-        } catch (emailError) {
-          logError("refund_email_send_failed", { error: String(emailError) });
+            await supabase
+              .from("orders")
+              .update({
+                refund_email_sent_at: new Date().toISOString(),
+                refund_email_message_id: emailResult.messageId,
+              })
+              .eq("id", order.id);
+          } catch (emailError) {
+            logError("refund_email_send_failed", { error: String(emailError) });
+          }
         }
 
         // Storno faktura assumes a full refund. For partial refunds, admin must handle manually.
@@ -225,8 +232,7 @@ export async function handleStripeWebhook(req: Request, ctx: StripeWebhookCtx): 
         }
 
         // Issue storno faktura (neplátce DPH) for the refunded invoice.
-        // Fire-and-forget — does not block the refund email or webhook ack.
-        await fireCreateStornoInvoice(supabase, order.id);
+        await inBackground(fireCreateStornoInvoice(supabase, order.id));
         break;
       }
 
@@ -628,11 +634,7 @@ async function handleCheckoutCompleted(
       metadata: metadata as Record<string, string>,
     });
 
-    if (typeof EdgeRuntime !== "undefined" && EdgeRuntime) {
-      EdgeRuntime.waitUntil(followUps);
-    } else {
-      await followUps; // lokální deno test / functions serve fallback
-    }
+    await inBackground(followUps);
   }
 
   // Až po naplánování follow-upů: hlášení čeká na odeslání a nesmí je zdržet.
